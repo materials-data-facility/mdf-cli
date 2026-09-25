@@ -310,6 +310,16 @@ Lane D contract:
   - GAP-8 facet-prefix/autocomplete endpoint
   - F-11 semantic search UI
   - author pages, curated collections, `POST /citation/batch`, submission timeline, backend uploads
+- **Async worker fan-out runs inline (found 2026-09-25, deferred by the maintainer).** `AsyncWorkerFunction` has
+  `ASYNC_DISPATCH_MODE: inline` (`connect_server/aws/template.yaml:351`), so the link-health sweep and embeddings
+  rebuild run every per-record job synchronously inside one 120 s invocation. The budget is checked only per
+  group of 10, so the invocation times out, retries 3 times from the old cursor, and dead-letters. Deploy 4
+  (25330cf) didn't fix this; its tests never exercise SQS dispatch from the worker. State after the 2026-09-25 runs:
+  link health 785/951, embeddings 951/969, DLQ 3. **Fix:** copy the API function's block for the worker:
+  `ASYNC_DISPATCH_MODE: !If [IsDevAuth, "inline", "sqs"]`, `ASYNC_QUEUE_URL: !Ref AsyncJobsQueue`, and an
+  `SQSSendMessagePolicy` on `AsyncJobsQueue` (the worker only has `SQSPollerPolicy`). This also makes the
+  post-publish embedding (`v2/async_jobs.py:1073`) its own job. Then re-run both jobs. Until then, the nightly
+  link-health schedule is expected to time out and add a DLQ message each night.
 - **Security fast-follows:**
   - SEC-M2 (WAF or shared rate limiter)
   - SEC-M5 remainder (invalidation on delete/ACL change)
