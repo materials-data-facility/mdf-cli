@@ -85,6 +85,19 @@ def load_manifest(path: Path) -> ManifestConfig:
         if not isinstance(data_sources, list):
             data_sources = [data_sources]
         data["data_sources"] = _normalize_data_sources(data_sources)
+    if "keywords" in data:
+        raw_kw = data.pop("keywords")
+        if raw_kw is not None:
+            kw_list = [raw_kw] if isinstance(raw_kw, str) else list(raw_kw)
+            existing = data.get("subjects")
+            if existing is None:
+                data["subjects"] = kw_list
+            else:
+                merged = [existing] if isinstance(existing, str) else list(existing)
+                for item in kw_list:
+                    if item not in merged:
+                        merged.append(item)
+                data["subjects"] = merged
     return ManifestConfig(**data)
 
 

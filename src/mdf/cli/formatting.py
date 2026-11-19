@@ -404,12 +404,10 @@ def confirm_or_abort(
     The one implementation for every mutating command (dataset withdraw /
     resubmit, admin approve / reject / delete / rebuild-embeddings).
 
-    ``--yes`` always skips it. Under ``--json`` a prompt is impossible — it
-    would write chrome onto stdout and block a pipeline — so the missing
-    ``--yes`` is a usage error (the shared envelope, exit
-    :data:`EXIT_USAGE`) rather than a silent go-ahead. A non-TTY stdin without
-    ``--json`` keeps the historical behaviour of proceeding, so existing
-    scripts are unaffected.
+    ``--yes`` always skips it. In non-interactive contexts (both ``--json`` and
+    any non-TTY stdin such as scripts, pipes, or CI runners), a prompt cannot
+    be answered safely, so omitting ``--yes`` fails closed with
+    :data:`EXIT_USAGE` rather than proceeding destructively.
     """
     import typer
 
@@ -423,7 +421,15 @@ def confirm_or_abort(
         )
     probe = is_interactive or interactive_stdin
     if not probe():
-        return
+        console.print()
+        console.print(
+            theme.error_panel(
+                "Confirmation required in non-interactive mode.",
+                title="Confirmation required",
+                hint="pass --yes to confirm non-interactively",
+            )
+        )
+        raise typer.Exit(code=EXIT_USAGE)
     if not typer.confirm(question, default=False):
         raise typer.Exit(code=EXIT_ERROR)
 

@@ -29,12 +29,12 @@ class _RecordingHTTPClient:
 
 
 def test_from_env_reads_auth(monkeypatch):
-    monkeypatch.setenv("MDF_API_URL", "https://example.org")
+    monkeypatch.setenv("MDF_API_URL", "https://api-dev.materialsdatafacility.org")
     monkeypatch.setenv("MDF_CONNECT_TOKEN", "token-123")
     monkeypatch.setenv("MDF_DEV_USER_ID", "user-123")
 
     client = BackendClient.from_env()
-    assert client.base_url == "https://example.org"
+    assert client.base_url == "https://api-dev.materialsdatafacility.org"
     assert client._token == "token-123"
     assert client._user_id == "user-123"
 
@@ -61,7 +61,9 @@ def test_authenticated_uses_env_token(monkeypatch):
     monkeypatch.setenv("MDF_CONNECT_TOKEN", "env-token")
     monkeypatch.delenv("MDF_DEV_USER_ID", raising=False)
 
-    client = BackendClient.authenticated(base_url="https://example.org", service_instance="dev")
+    client = BackendClient.authenticated(
+        base_url="https://api-dev.materialsdatafacility.org", service_instance="dev"
+    )
     assert client._token == "env-token"
     assert client._user_id is None
 
@@ -102,7 +104,9 @@ def test_authenticated_uses_confidential_credentials(monkeypatch):
     fake_globus_sdk = SimpleNamespace(ConfidentialAppAuthClient=_FakeConfidentialClient)
     monkeypatch.setitem(sys.modules, "globus_sdk", fake_globus_sdk)
 
-    client = BackendClient.authenticated(base_url="https://example.org", service_instance="prod")
+    client = BackendClient.authenticated(
+        base_url="https://api.materialsdatafacility.org", service_instance="prod"
+    )
     assert captured["client_id"] == "client-id"
     assert captured["client_secret"] == "client-secret"
     assert "requested_scopes" in captured

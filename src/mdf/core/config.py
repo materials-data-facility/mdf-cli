@@ -20,6 +20,17 @@ def _default_config_path() -> Path:
     return Path.home() / ".config" / "mdf" / "config.json"
 
 
+def ensure_config_dir(path: Path) -> Path:
+    """Create the MDF config directory with owner-only (0o700) permissions."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        if not path.is_symlink():
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
 class GlobalConfig:
     """JSON-backed global config at ~/.config/mdf/config.json."""
 
@@ -38,7 +49,7 @@ class GlobalConfig:
             self._data = {}
 
     def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_config_dir(self._path.parent)
         self._path.write_text(json.dumps(self._data, indent=2) + "\n", encoding="utf-8")
 
     # --- Typed properties ---
@@ -200,7 +211,7 @@ def _write_saved_tokens(tokens: dict) -> Path:
         if path.exists():
             path.unlink()
         return path
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_config_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:

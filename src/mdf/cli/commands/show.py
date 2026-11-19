@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import inspect
+from typing import Any, Optional
 
 import typer
 from rich.markup import escape
@@ -177,6 +178,19 @@ def related(
 
 
 
+def _call_with_track_false(fn: Any, source_id: str) -> Any:
+    """Call a preview endpoint with ``track=False`` when supported."""
+    try:
+        sig = inspect.signature(fn)
+        if "track" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            return fn(source_id, track=False)
+    except (TypeError, ValueError):
+        pass
+    return fn(source_id)
+
+
 @app.command(rich_help_panel=PANEL_EXPLORE)
 def show(
     source_id: str = typer.Argument(..., help="Dataset source ID"),
@@ -198,7 +212,7 @@ def show(
         mdf show my_dataset_v1 --files
         mdf show my_dataset_v1 --json
     """
-    from mdf.cli.dataset_cmd import is_missing_profile, render_files
+    from mdf.cli.dataset_cmd import is_missing_profile, render_files, render_sample
 
     resolved = resolve_service(service)
     with open_client(api_url=api_url, token=token, service=resolved, dev_user=dev_user, json_mode=json_output) as client:
@@ -207,10 +221,13 @@ def show(
             result = client.get_card(source_id, version=version)
             citation_result = None
             files_result = None
+            sample_result = None
             if cite and is_success(result):
                 citation_result = client.get_citation(source_id, format="apa", version=version)
-            if (files or sample) and is_success(result):
-                files_result = client.dataset_sample(source_id) if sample else client.dataset_preview(source_id)
+            if files and is_success(result):
+                files_result = _call_with_track_false(client.dataset_files, source_id)
+            if sample and is_success(result):
+                sample_result = _call_with_track_false(client.dataset_sample, source_id)
 
     if json_output:
         # The API response already is {"success", "card", "permissions"}: emit
@@ -219,8 +236,12 @@ def show(
         if citation_result:
             output["citation"] = citation_result
         if files_result is not None:
-            output["sample" if sample else "files"] = (
+            output["files"] = (
                 None if is_missing_profile(files_result) else dict(files_result)
+            )
+        if sample_result is not None:
+            output["sample"] = (
+                None if is_missing_profile(sample_result) else dict(sample_result)
             )
         emit_json_result(result, output)
         return
@@ -283,7 +304,9 @@ def show(
             console.print(theme.panel(escape(str(apa)), title="Citation"))
 
     if files_result is not None:
-        render_files(files_result, source_id, sample=sample)
+        render_files(files_result, source_id, sample=False)
+    if sample_result is not None:
+        render_sample(sample_result, source_id)
 
     next_steps = [f"mdf cite {source_id}", f"mdf clone {source_id}"]
     if not files:

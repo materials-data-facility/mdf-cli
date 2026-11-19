@@ -3,7 +3,7 @@ from __future__ import annotations
 import warnings
 from typing import Any, Dict, List, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Author(BaseModel):
@@ -97,6 +97,26 @@ class ManifestConfig(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _alias_keywords_to_subjects(cls, data: Any) -> Any:
+        """Accept ``keywords`` as an alias for ``subjects`` so it is never silently dropped."""
+        if isinstance(data, dict) and "keywords" in data:
+            data = dict(data)
+            raw_kw = data.pop("keywords")
+            if raw_kw is not None:
+                kw_list = [raw_kw] if isinstance(raw_kw, str) else list(raw_kw)
+                existing = data.get("subjects")
+                if existing is None:
+                    data["subjects"] = kw_list
+                else:
+                    merged = [existing] if isinstance(existing, str) else list(existing)
+                    for item in kw_list:
+                        if item not in merged:
+                            merged.append(item)
+                    data["subjects"] = merged
+        return data
+
     def to_metadata_payload(self) -> Dict[str, Any]:
         """Convert ManifestConfig to the flat v2 metadata API format.
 
@@ -150,7 +170,7 @@ class ManifestConfig(BaseModel):
         # Organization
         if self.organization:
             payload["organization"] = self.organization
-        if self.acl:
+        if self.acl is not None:
             payload["acl"] = self.acl
         if self.tags:
             payload["tags"] = self.tags

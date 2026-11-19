@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 import typer
@@ -54,6 +55,15 @@ def status(
 
     lookup_id = source_id
     if not lookup_id:
+        manifest_path = Path.cwd() / "mdf.yaml"
+        if manifest_path.exists():
+            try:
+                from mdf.core.manifest import load_manifest
+
+                lookup_id = load_manifest(manifest_path).source_id
+            except Exception:
+                lookup_id = None
+    if not lookup_id:
         cfg = GlobalConfig()
         lookup_id = cfg.last_source_id
         if not lookup_id:
@@ -88,6 +98,7 @@ def status(
                 api_url=api_url,
                 token=token,
                 dev_user=dev_user,
+                version=version,
                 json_output=json_output,
                 announce=True,
             )

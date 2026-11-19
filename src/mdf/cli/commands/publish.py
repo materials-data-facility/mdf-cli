@@ -71,6 +71,11 @@ def publish(
     title: Optional[str] = typer.Option(None, "--title", "-t", help="Dataset title"),
     author: Optional[List[str]] = typer.Option(None, "--author", "-a", help="Author name (repeatable)"),
     description: Optional[str] = typer.Option(None, "--description", "-d", help="Dataset description"),
+    acl: Optional[List[str]] = typer.Option(
+        None,
+        "--acl",
+        help="Access control: 'public' or Globus group UUID (repeatable)",
+    ),
     dry_run: bool = typer.Option(True, "--dry-run/--submit", help="Preview without submitting"),
     test: bool = typer.Option(False, "--test", help="Submit to test environment"),
     update: bool = typer.Option(
@@ -126,6 +131,7 @@ def publish(
         title=title,
         author=author,
         description=description,
+        acl=acl,
         dry_run=dry_run,
         test=test,
         update=update,
@@ -149,6 +155,11 @@ def check(
     title: Optional[str] = typer.Option(None, "--title", "-t", help="Dataset title"),
     author: Optional[List[str]] = typer.Option(None, "--author", "-a", help="Author name (repeatable)"),
     description: Optional[str] = typer.Option(None, "--description", "-d", help="Dataset description"),
+    acl: Optional[List[str]] = typer.Option(
+        None,
+        "--acl",
+        help="Access control: 'public' or Globus group UUID (repeatable)",
+    ),
     update: bool = typer.Option(False, "--update", "-u", help="Check an update: --update [ID]"),
     json_output: JsonOpt = False,
     service: ServiceOpt = None,
@@ -175,6 +186,7 @@ def check(
         title=title,
         author=author,
         description=description,
+        acl=acl,
         dry_run=True,
         test=False,
         update=update,
@@ -191,13 +203,20 @@ def check(
 
 
 def _flag_manifest(
-    *, title: Optional[str], author: Optional[List[str]], description: Optional[str]
+    *,
+    title: Optional[str],
+    author: Optional[List[str]],
+    description: Optional[str],
+    acl: Optional[List[str]] = None,
 ) -> "ManifestConfig":
     """A manifest holding only the metadata flags actually given (for merging)."""
     from mdf.models.config import ManifestConfig
 
     given = {"title": title, "authors": author, "description": description}
-    return ManifestConfig(**{key: value for key, value in given.items() if value})
+    fields = {key: value for key, value in given.items() if value}
+    if acl is not None:
+        fields["acl"] = list(acl)
+    return ManifestConfig(**fields)
 
 
 
@@ -276,7 +295,16 @@ def _update_manifest(
         console.print(theme.error_panel(escape(message), title=f"Could not load {target_id}"))
         raise typer.Exit(code=EXIT_NETWORK)
 
-    manifest = merge_manifests(merge_manifests(manifest_from_metadata(metadata), yaml_layer), flags)
+    base_manifest = manifest_from_metadata(metadata)
+    # Preserve the dataset's existing v2.1 top-level ACL (falling back to
+    # dataset_mdata.acl) so dry-run/check accurately show inherited visibility.
+    inherited_acl = submission.get("acl") if isinstance(submission, dict) else None
+    if inherited_acl is None:
+        inherited_acl = metadata.get("acl")
+    if isinstance(inherited_acl, list) and inherited_acl:
+        base_manifest.acl = list(inherited_acl)
+
+    manifest = merge_manifests(merge_manifests(base_manifest, yaml_layer), flags)
     manifest.source_id = submission.get("source_id") or target_id
     manifest.data_sources = list(data)
     manifest.update_metadata_only = not data
@@ -290,6 +318,7 @@ def _run_publish(
     title: Optional[str],
     author: Optional[List[str]],
     description: Optional[str],
+    acl: Optional[List[str]] = None,
     dry_run: bool,
     test: bool,
     update: bool,
@@ -318,7 +347,7 @@ def _run_publish(
                 update_id=update_id,
                 data=data,
                 manifest_path=manifest_path if manifest_path.exists() else None,
-                flags=_flag_manifest(title=title, author=author, description=description),
+                flags=_flag_manifest(title=title, author=author, description=description, acl=acl),
                 json_output=json_output,
                 resolved=resolved,
                 api_url=api_url,
@@ -344,6 +373,7 @@ def _run_publish(
             data_sources=list(data),
             publisher=cfg.publisher,
             organization=cfg.organization,
+            acl=list(acl) if acl is not None else None,
         )
         agent = MDFAgent(root=None, manifest=manifest)
 
@@ -355,6 +385,8 @@ def _run_publish(
             agent.manifest.authors = author
         if description:
             agent.manifest.description = description
+        if acl is not None:
+            agent.manifest.acl = list(acl)
         if not agent.manifest.data_sources:
             agent.manifest.data_sources = ["."]
 
@@ -453,6 +485,9 @@ def _run_publish(
         console.print()
         console.print(theme.rule("Dry run — would update" if update else "Dry run — would submit"))
         console.print(f"[label]Target:[/label] {escape(str(target))} [secondary]({escape(resolved)})[/secondary]")
+        visibility = preflight.get("visibility")
+        if isinstance(visibility, dict) and visibility.get("label"):
+            console.print(f"[label]Visibility:[/label] {escape(str(visibility['label']))}")
         if update:
             console.print(f"[label]Source ID:[/label] {theme.ident(agent.manifest.source_id)}")
         console.print()
@@ -514,10 +549,11 @@ def _run_publish(
         return
 
     if published:
+        status_val = result.get("status") or "pending_curation"
         detail = theme.detail_table(label_width=11)
         detail.add_row("Source ID", theme.ident(source_id_val))
         detail.add_row("Service", escape(str(resolved)))
-        detail.add_row("Status", format_status_badge("pending_curation"))
+        detail.add_row("Status", format_status_badge(status_val))
         if version_val:
             detail.add_row("Version", theme.ident(version_val))
         console.print()
@@ -525,7 +561,7 @@ def _run_publish(
             detail,
             title="Updated successfully!" if update else "Published successfully!",
             emoji=theme.PACKAGE,
-            subtitle="awaiting curation",
+            subtitle="awaiting curation" if status_val == "pending_curation" else status_val.replace("_", " "),
         ))
         if saved_to_manifest:
             console.print(

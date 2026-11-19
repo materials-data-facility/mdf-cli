@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any, Dict, List, Optional
 
 import typer
@@ -132,11 +133,17 @@ def _render_identity(
 @app.command(rich_help_panel=PANEL_AUTH)
 def login(
     service: ServiceOpt = None,
+    api_url: ApiUrlOpt = None,
     token: TokenOpt = None,
+    token_stdin: bool = typer.Option(
+        False,
+        "--token-stdin",
+        help="Read the bearer token from stdin instead of passing --token on the command line",
+    ),
     save: bool = typer.Option(
         False,
         "--save",
-        help="With --token: keep the token for later commands (owner-only file under ~/.config/mdf)",
+        help="With --token/--token-stdin: keep the token for later commands (owner-only file under ~/.config/mdf)",
     ),
     no_browser: bool = typer.Option(
         False,
@@ -154,6 +161,7 @@ def login(
 
       MDF_CLIENT_ID + MDF_CLIENT_SECRET   Globus confidential client credentials
       MDF_CONNECT_TOKEN                   Pre-existing access token
+      mdf login --token-stdin --save      Read token from stdin, validate and keep it
       mdf login --token T --save          Validate T once and keep it for later commands
     """
     from mdf.auth.globus import (
@@ -175,21 +183,42 @@ def login(
             detail=escape(str(detail)),
             hint="check the token, or run `mdf login` for an interactive Globus login",
         ))
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=EXIT_AUTH)
+
+    if token and token_stdin:
+        console.print()
+        console.print(theme.error_panel(
+            "Pass either --token or --token-stdin, not both.",
+            title="Conflicting options",
+            hint="echo \"$TOKEN\" | mdf login --token-stdin --save",
+        ))
+        raise typer.Exit(code=EXIT_USAGE)
+
+    if token_stdin:
+        token = sys.stdin.read().strip()
+        if not token:
+            console.print()
+            console.print(theme.error_panel(
+                "No token received on stdin.",
+                title="Missing token",
+                hint="pipe a bearer token to stdin, e.g. `echo \"$TOKEN\" | mdf login --token-stdin`",
+            ))
+            raise typer.Exit(code=EXIT_USAGE)
 
     if save and not token:
         console.print()
         console.print(theme.error_panel(
-            "--save needs --token",
+            "--save needs --token or --token-stdin",
             title="Nothing to save",
-            hint="mdf login --token <ACCESS_TOKEN> --save  (or plain `mdf login` for a Globus login)",
+            hint="mdf login --token-stdin --save  (or plain `mdf login` for a Globus login)",
         ))
         raise typer.Exit(code=EXIT_USAGE)
 
     identity: Dict[str, str] = {}
     saved_path = None
+    target_url = api_url or _api_url_for_service(resolved)
     if token:
-        with open_client(public=False, token=token, service=resolved) as client:
+        with open_client(public=False, api_url=api_url, token=token, service=resolved) as client:
             try:
                 auth_result = client.auth_check()
             except Exception as exc:
@@ -208,7 +237,7 @@ def login(
             from mdf.core.config import save_token
 
             # Keyed by the API it was validated against: never sent elsewhere.
-            saved_path = save_token(token, _api_url_for_service(resolved))
+            saved_path = save_token(token, target_url)
     else:
         scope, _rs = get_scopes_for_service(resolved)
         try:
@@ -229,13 +258,15 @@ def login(
                 ),
             ))
             raise typer.Exit(code=EXIT_AUTH)
-        identity = _fetch_identity(service=resolved)
+        identity = _fetch_identity(service=resolved, api_url=api_url)
 
     detail = theme.detail_table(label_width=12)
     who = _identity_label(identity)
     if who:
         detail.add_row("Signed in as", escape(who))
     detail.add_row("Service", theme.ident(resolved))
+    if api_url:
+        detail.add_row("API URL", escape(str(api_url)))
     if token and saved_path:
         detail.add_row("Token", f"saved to {escape(str(saved_path))}")
     elif token:

@@ -7,32 +7,55 @@ from typing import Any, Dict, Iterable, List, Optional
 from mdf.core.agent import _extract_doi, _resolve_doi
 from mdf.core.backend_client import BackendClient, _api_url_for_service, credential_source
 from mdf.core.config import resolve_service
-from mdf.core.validation import validate_manifest
+from mdf.core.submission import (
+    _UPLOAD_SKIP_FILENAMES,
+    _is_hidden_relative,
+    _iter_uploadable_files,
+    _match_data_source_files,
+)
+from mdf.core.validation import validate_acl, validate_manifest
 from mdf.models.config import DataSource, ManifestConfig
 
 
 REMOTE_PREFIXES = ("globus://", "https://", "http://", "stream://")
-_SKIP_FILENAMES = {"mdf.yaml", ".gitignore"}
-
-
-def _is_hidden_relative(path: Path, root: Path) -> bool:
-    try:
-        relative = path.relative_to(root)
-    except ValueError:
-        return False
-    return any(part.startswith(".") for part in relative.parts)
+_SKIP_FILENAMES = set(_UPLOAD_SKIP_FILENAMES)
 
 
 def _iter_visible_files(root: Path) -> Iterable[Path]:
-    if not root.exists() or not root.is_dir():
-        return []
-    return (
-        path
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-        and path.name not in _SKIP_FILENAMES
-        and not _is_hidden_relative(path, root)
-    )
+    return _iter_uploadable_files(root)
+
+
+def effective_visibility(manifest: ManifestConfig) -> Dict[str, Any]:
+    """Summarize effective dataset visibility for preflight and dry-run display."""
+    acl_errors = validate_acl(manifest.acl, manifest.dataset_acl)
+    if acl_errors:
+        return {
+            "mode": "invalid",
+            "acl": manifest.acl,
+            "defaulted": False,
+            "label": "invalid (blocked by ACL validation)",
+        }
+    if manifest.acl is None:
+        return {
+            "mode": "public",
+            "acl": ["public"],
+            "defaulted": True,
+            "label": "public (default — visible to everyone)",
+        }
+    cleaned = [entry.strip() for entry in manifest.acl]
+    if [entry.lower() for entry in cleaned] == ["public"]:
+        return {
+            "mode": "public",
+            "acl": ["public"],
+            "defaulted": False,
+            "label": "public (visible to everyone)",
+        }
+    return {
+        "mode": "restricted",
+        "acl": cleaned,
+        "defaulted": False,
+        "label": f"restricted ({', '.join(cleaned)})",
+    }
 
 
 def suggest_data_sources(root: Path, limit: int = 3) -> List[str]:
@@ -116,17 +139,30 @@ def _inspect_local_path(path: Path, root: Path) -> Dict[str, Any]:
     info["total_bytes"] = sum(file_path.stat().st_size for file_path in visible_files)
 
     hidden_skipped = 0
+    external_symlinks_skipped = 0
+    path_resolved = path.resolve()
     for file_path in path.rglob("*"):
+        if file_path.is_symlink():
+            try:
+                target = file_path.resolve(strict=True)
+                if not target.is_relative_to(path_resolved):
+                    external_symlinks_skipped += 1
+                    continue
+            except OSError:
+                external_symlinks_skipped += 1
+                continue
         if not file_path.is_file():
             continue
         if file_path.name in _SKIP_FILENAMES or _is_hidden_relative(file_path, path):
             hidden_skipped += 1
     info["hidden_skipped"] = hidden_skipped
+    if external_symlinks_skipped:
+        info["external_symlinks_skipped"] = external_symlinks_skipped
 
     if path.is_symlink():
         try:
             resolved = path.resolve()
-            if not str(resolved).startswith(str(root.resolve())):
+            if not resolved.is_relative_to(root.resolve()):
                 info["outside_root"] = True
         except OSError:
             info["outside_root"] = True
@@ -188,16 +224,26 @@ def run_preflight(
             info = _inspect_local_path(base_path, root)
             info["source"] = source_label
 
-            if isinstance(source, DataSource) and source.include:
-                matched = info["file_count"]
-                if matched == 0:
+            if isinstance(source, DataSource) and (source.include or source.exclude):
+                matched_files = _match_data_source_files(base_path, source)
+                info["file_count"] = len(matched_files)
+                info["total_bytes"] = sum(file_path.stat().st_size for file_path in matched_files)
+                if source.include:
+                    info["include_patterns"] = list(source.include)
+                if source.exclude:
+                    info["exclude_patterns"] = list(source.exclude)
+                if len(matched_files) == 0:
+                    msg = (
+                        f"Data source include patterns matched no files: {source_label}"
+                        if source.include
+                        else f"Data source has no files remaining after exclude patterns: {source_label}"
+                    )
                     _add_issue(
                         issues,
                         "blocking",
-                        f"Data source include patterns matched no files: {source_label}",
+                        msg,
                         "Update the include/exclude rules or point at a directory with visible files.",
                     )
-                info["include_patterns"] = list(source.include)
             elif base_path.is_dir() and info["file_count"] == 0:
                 _add_issue(
                     issues,
@@ -211,6 +257,12 @@ def run_preflight(
                     issues,
                     "info",
                     f"{info['hidden_skipped']} hidden file(s) will be skipped under {source_label}",
+                )
+            if info.get("external_symlinks_skipped"):
+                _add_issue(
+                    issues,
+                    "warning",
+                    f"{info['external_symlinks_skipped']} symlink(s) resolving outside {source_label} will be skipped",
                 )
             if info.get("outside_root"):
                 _add_issue(
@@ -285,10 +337,12 @@ def run_preflight(
                     "Fix the service selection or API URL before submitting.",
                 )
 
+    visibility = effective_visibility(manifest)
     blocking = [issue for issue in issues if issue["severity"] == "blocking"]
     return {
         "success": not blocking,
         "issues": issues,
+        "visibility": visibility,
         "source_summary": {
             "count": len(inspected_sources),
             "files": total_files,

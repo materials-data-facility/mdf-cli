@@ -105,10 +105,59 @@ def site_url_for(service_instance: Optional[str] = None, api_url: Optional[str] 
 
 #: Hosts that are always loopback: a local dev backend may receive a cached login.
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
-#: Env var that lets a cached Globus login be sent to an --api-url / MDF_API_URL
-#: host outside the known service map.
+#: Env var that lets a cached Globus login or ambient env credentials be sent to
+#: an --api-url / MDF_API_URL host outside the known service map.
 TRUST_API_URL_ENV = "MDF_TRUST_API_URL"
+#: Env var that opts into plaintext http:// for non-loopback API hosts (dev only).
+ALLOW_INSECURE_HTTP_ENV = "MDF_ALLOW_INSECURE_HTTP"
 _TRUTHY = {"1", "true", "yes", "on", "y"}
+
+
+def _validate_base_url(base_url: str) -> str:
+    """Enforce HTTPS for all non-loopback BackendClient hosts unless explicitly overridden."""
+    raw = str(base_url or "").strip()
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        raise ValueError(
+            f"Invalid API URL '{base_url}': expected an https:// URL (or http:// on loopback)."
+        )
+    if scheme == "https":
+        return raw
+    if scheme == "http":
+        if host in _LOOPBACK_HOSTS:
+            return raw
+        if (os.environ.get(ALLOW_INSECURE_HTTP_ENV) or "").strip().lower() in _TRUTHY:
+            return raw
+        raise ValueError(
+            f"Refusing to connect over plaintext HTTP to non-loopback host '{base_url}'. "
+            f"Use https:// (or set {ALLOW_INSECURE_HTTP_ENV}=1 for local development)."
+        )
+    raise ValueError(
+        f"Unsupported API URL scheme '{scheme}' in '{base_url}': expected https://."
+    )
+
+
+def _encode_source_id(source_id: str) -> str:
+    """Validate and percent-encode a dataset ``source_id`` for safe URL path interpolation."""
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise ValueError("source_id must be a non-empty string")
+    if "\x00" in source_id:
+        raise ValueError("source_id must not contain null bytes")
+    if source_id.strip() in (".", "..") or "/" in source_id or "\\" in source_id:
+        raise ValueError(f"Invalid source_id: {source_id!r}")
+    return quote(source_id, safe="")
+
+
+def _encode_file_subpath(path: str) -> str:
+    """Validate and percent-encode a relative file path for ``/preview/{id}/files/{path}``."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError(f"Invalid file path: {path!r}")
+    normalized = path.replace("\\", "/")
+    if normalized.startswith("/") or ".." in normalized.split("/"):
+        raise ValueError(f"Invalid file path: {path!r}")
+    return quote(normalized, safe="/")
 
 
 def is_trusted_api_url(url: str) -> bool:
@@ -161,9 +210,13 @@ def credential_source(
     resolved_service = core_config.resolve_service(service_instance).strip().lower()
     if token:
         return "token"
-    if os.environ.get("MDF_CONNECT_TOKEN"):
+    if os.environ.get("MDF_CONNECT_TOKEN") and is_trusted_api_url(url):
         return "env_token"
-    if os.environ.get("MDF_CLIENT_ID") and os.environ.get("MDF_CLIENT_SECRET"):
+    if (
+        os.environ.get("MDF_CLIENT_ID")
+        and os.environ.get("MDF_CLIENT_SECRET")
+        and is_trusted_api_url(url)
+    ):
         return "client_credentials"
     if dev_user_id or os.environ.get("MDF_DEV_USER_ID") or (
         resolved_service == "local" and os.environ.get("LOCAL_USER_ID")
@@ -191,7 +244,7 @@ class BackendClient:
         mdf_connect_token: Optional[str] = None,
         groups_token: Optional[str] = None,
     ):
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _validate_base_url(base_url).rstrip("/")
         self._client = httpx.Client(timeout=30.0)
         self._token = token
         self._user_id = user_id
@@ -204,6 +257,16 @@ class BackendClient:
     def from_env(cls) -> "BackendClient":
         base_url = os.environ.get("MDF_API_URL") or _api_url_for_service()
         token = os.environ.get("MDF_CONNECT_TOKEN")
+        if token and not is_trusted_api_url(base_url):
+            from mdf.core.exceptions import AuthRequired
+
+            raise AuthRequired(
+                f"Not sending MDF_CONNECT_TOKEN to {base_url}: it is not a known MDF service",
+                hint=(
+                    f"set {TRUST_API_URL_ENV}=1 if you trust this host, "
+                    "or pass an explicit token to BackendClient(base_url=..., token=...)"
+                ),
+            )
         user_id = os.environ.get("MDF_DEV_USER_ID")
         return cls(base_url=base_url, token=token, user_id=user_id)
 
@@ -243,13 +306,35 @@ class BackendClient:
         url = base_url or _api_url_for_service(resolved_service)
         normalized_service = resolved_service.strip().lower()
 
-        resolved_token = token or os.environ.get("MDF_CONNECT_TOKEN")
-        if resolved_token:
-            return cls(base_url=url, token=resolved_token)
+        # Explicit --token is always the caller's deliberate choice for this URL.
+        if token:
+            return cls(base_url=url, token=token)
+
+        env_token = os.environ.get("MDF_CONNECT_TOKEN")
+        if env_token:
+            if not is_trusted_api_url(url):
+                from mdf.core.exceptions import AuthRequired
+
+                raise AuthRequired(
+                    f"Not sending MDF_CONNECT_TOKEN to {url}: it is not a known MDF service",
+                    hint=(
+                        f"pass --token explicitly for this API, "
+                        f"or set {TRUST_API_URL_ENV}=1 if you trust this host"
+                    ),
+                )
+            return cls(base_url=url, token=env_token)
 
         confidential_client_id = os.environ.get("MDF_CLIENT_ID")
         confidential_client_secret = os.environ.get("MDF_CLIENT_SECRET")
         if confidential_client_id and confidential_client_secret:
+            if not is_trusted_api_url(url):
+                from mdf.core.exceptions import AuthRequired
+
+                raise AuthRequired(
+                    f"Not sending confidential client credentials (MDF_CLIENT_ID) to {url}: "
+                    "it is not a known MDF service",
+                    hint=f"set {TRUST_API_URL_ENV}=1 if you trust this host",
+                )
             # Lazy import so token/dev-user workflows do not require globus_sdk.
             import globus_sdk
 
@@ -347,6 +432,12 @@ class BackendClient:
     def close(self) -> None:
         self._client.close()
 
+    def __enter__(self) -> "BackendClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     def health(self) -> Dict[str, Any]:
         return self._request("GET", "/health")
 
@@ -357,8 +448,9 @@ class BackendClient:
         return self._request("POST", "/submit", json_data=payload)
 
     def status(self, source_id: str, version: Optional[str] = None) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
         params = {"version": version} if version else None
-        return self._request("GET", f"/status/{source_id}", params=params)
+        return self._request("GET", f"/status/{sid}", params=params)
 
     def submissions(
         self,
@@ -405,8 +497,9 @@ class BackendClient:
         return self._request("GET", "/curation/pending", params=params)
 
     def curation_detail(self, source_id: str, version: Optional[str] = None) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
         params = {"version": version} if version else None
-        return self._request("GET", f"/curation/{source_id}", params=params)
+        return self._request("GET", f"/curation/{sid}", params=params)
 
     def curation_approve(
         self,
@@ -416,6 +509,7 @@ class BackendClient:
         metadata_updates: Optional[Dict[str, Any]] = None,
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
         payload: Dict[str, Any] = {"mint_doi": mint_doi}
         if notes is not None:
             payload["notes"] = notes
@@ -423,7 +517,7 @@ class BackendClient:
             payload["metadata_updates"] = metadata_updates
         if version:
             payload["version"] = version
-        return self._request("POST", f"/curation/{source_id}/approve", json_data=payload)
+        return self._request("POST", f"/curation/{sid}/approve", json_data=payload)
 
     def curation_reject(
         self,
@@ -432,12 +526,13 @@ class BackendClient:
         suggestions: Optional[str] = None,
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
         payload: Dict[str, Any] = {"reason": reason}
         if suggestions is not None:
             payload["suggestions"] = suggestions
         if version:
             payload["version"] = version
-        return self._request("POST", f"/curation/{source_id}/reject", json_data=payload)
+        return self._request("POST", f"/curation/{sid}/reject", json_data=payload)
 
     def update_status(self, source_id: str, version: str, status: str) -> Dict[str, Any]:
         payload = {"source_id": source_id, "version": version, "status": status}
@@ -445,12 +540,13 @@ class BackendClient:
 
     def versions(self, source_id: str, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
         """Get version history for a dataset."""
+        sid = _encode_source_id(source_id)
         params: Dict[str, Any] = {}
         if limit != 50:
             params["limit"] = limit
         if offset:
             params["offset"] = offset
-        return self._request("GET", f"/versions/{source_id}", params=params or None)
+        return self._request("GET", f"/versions/{sid}", params=params or None)
 
     def edit_metadata(
         self,
@@ -459,10 +555,11 @@ class BackendClient:
         **fields,
     ) -> Dict[str, Any]:
         """Edit metadata on a submission."""
+        sid = _encode_source_id(source_id)
         payload: Dict[str, Any] = {k: v for k, v in fields.items() if v is not None}
         if version:
             payload["version"] = version
-        return self._request("POST", f"/submissions/{source_id}/metadata", json_data=payload)
+        return self._request("POST", f"/submissions/{sid}/metadata", json_data=payload)
 
     def withdraw(
         self,
@@ -471,10 +568,11 @@ class BackendClient:
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Withdraw a pending_curation submission."""
+        sid = _encode_source_id(source_id)
         payload: Dict[str, Any] = {"reason": reason}
         if version:
             payload["version"] = version
-        return self._request("POST", f"/submissions/{source_id}/withdraw", json_data=payload)
+        return self._request("POST", f"/submissions/{sid}/withdraw", json_data=payload)
 
     def resubmit(
         self,
@@ -483,10 +581,11 @@ class BackendClient:
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Resubmit a rejected submission."""
+        sid = _encode_source_id(source_id)
         payload: Dict[str, Any] = {"notes": notes}
         if version:
             payload["version"] = version
-        return self._request("POST", f"/submissions/{source_id}/resubmit", json_data=payload)
+        return self._request("POST", f"/submissions/{sid}/resubmit", json_data=payload)
 
     def version_diff(
         self,
@@ -495,8 +594,9 @@ class BackendClient:
         to_version: str,
     ) -> Dict[str, Any]:
         """Get a structured diff between two versions."""
+        sid = _encode_source_id(source_id)
         params = {"from": from_version, "to": to_version}
-        return self._request("GET", f"/versions/{source_id}/diff", params=params)
+        return self._request("GET", f"/versions/{sid}/diff", params=params)
 
     def delete_submission(
         self,
@@ -505,10 +605,11 @@ class BackendClient:
         version: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Soft-delete a submission (curator-only)."""
+        sid = _encode_source_id(source_id)
         payload: Dict[str, Any] = {"reason": reason}
         if version:
             payload["version"] = version
-        return self._request("POST", f"/submissions/{source_id}/delete", json_data=payload)
+        return self._request("POST", f"/submissions/{sid}/delete", json_data=payload)
 
     def admin_stats(self) -> Dict[str, Any]:
         """Get admin statistics (curator-only)."""
@@ -516,12 +617,27 @@ class BackendClient:
 
     def dataset_stats(self, source_id: str) -> Dict[str, Any]:
         """Get access/download stats for a published dataset."""
-        return self._request("GET", f"/stats/{source_id}")
+        sid = _encode_source_id(source_id)
+        return self._request("GET", f"/stats/{sid}")
 
-    def get_card(self, source_id: str, version: Optional[str] = None) -> Dict[str, Any]:
+    def get_card(
+        self,
+        source_id: str,
+        version: Optional[str] = None,
+        *,
+        format: Optional[str] = None,
+        track: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """Get a dataset preview card."""
-        params = {"version": version} if version else None
-        return self._request("GET", f"/card/{source_id}", params=params)
+        sid = _encode_source_id(source_id)
+        params: Dict[str, Any] = {}
+        if version:
+            params["version"] = version
+        if format:
+            params["format"] = format
+        if track is not None:
+            params["track"] = "true" if track else "false"
+        return self._request("GET", f"/card/{sid}", params=params or None)
 
     def get_citation(
         self,
@@ -536,10 +652,11 @@ class BackendClient:
             format: Citation format (bibtex, ris, apa, datacite, all)
             version: Optional version
         """
+        sid = _encode_source_id(source_id)
         params = {"format": format}
         if version:
             params["version"] = version
-        return self._request("GET", f"/citation/{source_id}", params=params)
+        return self._request("GET", f"/citation/{sid}", params=params)
 
     #: Facet filters accepted by ``GET /search``. Values must be whole facet
     #: values as returned in the response's ``facets`` (the backend indexes
@@ -605,13 +722,15 @@ class BackendClient:
 
     def related_by_author(self, source_id: str, limit: int = 20) -> Dict[str, Any]:
         """Datasets that share one or more authors with `source_id`."""
+        sid = _encode_source_id(source_id)
         params = {"by": "author", "limit": str(limit)}
-        return self._request("GET", f"/datasets/{source_id}/related", params=params)
+        return self._request("GET", f"/datasets/{sid}/related", params=params)
 
     def similar_by_embedding(self, source_id: str, limit: int = 10) -> Dict[str, Any]:
         """Datasets nearest to `source_id` by embedding cosine similarity."""
+        sid = _encode_source_id(source_id)
         params = {"by": "similar", "limit": str(limit)}
-        return self._request("GET", f"/datasets/{source_id}/related", params=params)
+        return self._request("GET", f"/datasets/{sid}/related", params=params)
 
     def embedding_status(self) -> Dict[str, Any]:
         """Curator-only: coverage + snapshot info for dataset embeddings."""
@@ -633,21 +752,30 @@ class BackendClient:
         """Curator-only: rebuild just the S3 snapshot from existing embeddings."""
         return self._request("POST", "/admin/embeddings/snapshot", json_data={})
 
-    def dataset_preview(self, source_id: str) -> Dict[str, Any]:
-        return self._request("GET", f"/preview/{source_id}")
+    def dataset_preview(self, source_id: str, *, track: Optional[bool] = None) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
+        params = {"track": "true" if track else "false"} if track is not None else None
+        return self._request("GET", f"/preview/{sid}", params=params)
 
-    def dataset_files(self, source_id: str) -> Dict[str, Any]:
-        return self._request("GET", f"/preview/{source_id}/files")
+    def dataset_files(self, source_id: str, *, track: Optional[bool] = None) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
+        params = {"track": "true" if track else "false"} if track is not None else None
+        return self._request("GET", f"/preview/{sid}/files", params=params)
 
     def dataset_file_detail(self, source_id: str, path: str) -> Dict[str, Any]:
-        encoded_path = quote(path, safe="/")
-        return self._request("GET", f"/preview/{source_id}/files/{encoded_path}")
+        sid = _encode_source_id(source_id)
+        encoded_path = _encode_file_subpath(path)
+        return self._request("GET", f"/preview/{sid}/files/{encoded_path}")
 
-    def dataset_sample(self, source_id: str) -> Dict[str, Any]:
-        return self._request("GET", f"/preview/{source_id}/sample")
+    def dataset_sample(self, source_id: str, *, track: Optional[bool] = None) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
+        params = {"track": "true" if track else "false"} if track is not None else None
+        return self._request("GET", f"/preview/{sid}/sample", params=params)
 
     _RETRY_STATUSES = {429, 502, 503, 504}
+    _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
     _MAX_RETRIES = 3
+    _MAX_RETRY_AFTER_SECONDS = 60.0
 
     def _request(
         self,
@@ -671,12 +799,15 @@ class BackendClient:
         if self._groups_token:
             headers["X-Groups-Token"] = self._groups_token
 
-        last_exc: Optional[Exception] = None
-        for attempt in range(self._MAX_RETRIES + 1):
+        # Never retry non-idempotent methods (e.g. POST /submit, /approve,
+        # /delete) to avoid duplicate submissions or repeated state transitions.
+        can_retry = method.upper() in self._IDEMPOTENT_METHODS
+        max_attempts = (self._MAX_RETRIES + 1) if can_retry else 1
+
+        for attempt in range(max_attempts):
             try:
                 response = self._client.request(method, url, json=json_data, params=params, headers=headers)
-            except httpx.ConnectError as exc:
-                last_exc = exc
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 if self.base_url == _V2_API_URLS["prod"]:
                     return ApiResult({
                         "success": False,
@@ -686,38 +817,29 @@ class BackendClient:
                             "MDF_SERVICE=staging and retry."
                         ),
                     })
-                if attempt < self._MAX_RETRIES:
+                if can_retry and attempt < max_attempts - 1:
                     time.sleep(2 ** attempt)
                     continue
-                return ApiResult({"success": False, "error": f"Connection failed after {self._MAX_RETRIES + 1} attempts: {exc}"})
-            except httpx.ConnectTimeout as exc:
-                # Same fast-fail as ConnectError: prod has no API yet, so
-                # retrying a connect timeout only makes the user wait
-                # 1 + 2 + 4 seconds for the same certain failure.
-                last_exc = exc
-                if self.base_url == _V2_API_URLS["prod"]:
-                    return ApiResult({
-                        "success": False,
-                        "error": (
-                            f"Cannot connect to the production MDF API at {self.base_url}. "
-                            "The production service is not available yet; set "
-                            "MDF_SERVICE=staging and retry."
-                        ),
-                    })
-                if attempt < self._MAX_RETRIES:
+                attempts_label = "1 attempt" if attempt == 0 else f"{attempt + 1} attempts"
+                return ApiResult({"success": False, "error": f"Connection failed after {attempts_label}: {exc}"})
+            except (httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+                if can_retry and attempt < max_attempts - 1:
                     time.sleep(2 ** attempt)
                     continue
-                return ApiResult({"success": False, "error": f"Connection failed after {self._MAX_RETRIES + 1} attempts: {exc}"})
+                attempts_label = "1 attempt" if attempt == 0 else f"{attempt + 1} attempts"
+                return ApiResult({"success": False, "error": f"Request timed out or dropped after {attempts_label}: {exc}"})
+            except httpx.HTTPError as exc:
+                return ApiResult({"success": False, "error": f"HTTP transport error: {exc}"})
 
-            if response.status_code in self._RETRY_STATUSES and attempt < self._MAX_RETRIES:
+            if response.status_code in self._RETRY_STATUSES and can_retry and attempt < max_attempts - 1:
                 retry_after = response.headers.get("Retry-After")
                 if retry_after:
                     try:
-                        delay = float(retry_after)
+                        delay = min(max(0.0, float(retry_after)), self._MAX_RETRY_AFTER_SECONDS)
                     except ValueError:
-                        delay = 2 ** attempt
+                        delay = float(2 ** attempt)
                 else:
-                    delay = 2 ** attempt
+                    delay = float(2 ** attempt)
                 time.sleep(delay)
                 continue
 
@@ -747,4 +869,4 @@ class BackendClient:
                 return ApiResult(payload, status_code=status_code)
             return payload
 
-        return ApiResult({"success": False, "error": f"Request failed after {self._MAX_RETRIES + 1} attempts"})
+        return ApiResult({"success": False, "error": f"Request failed after {max_attempts} attempt(s)"})

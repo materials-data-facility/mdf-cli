@@ -382,7 +382,7 @@ class TestAuthCommands:
         )
 
         result = runner.invoke(app, ["login", "--token", "bad-token"])
-        assert result.exit_code == 1
+        assert result.exit_code == 4
         assert "Token validation failed for staging" in result.stdout
         assert "invalid token" in result.stdout
         assert "Authentication ready" not in result.stdout

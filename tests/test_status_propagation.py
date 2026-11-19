@@ -209,10 +209,13 @@ class _FakePreviewClient:
             return ApiResult({"detail": "Dataset not found"}, status_code=404)
         return ApiResult({"success": True, "card": {"source_id": source_id, "title": "T"}}, status_code=200)
 
-    def dataset_preview(self, source_id):
+    def dataset_preview(self, source_id, **kwargs):
         return self._result
 
-    def dataset_sample(self, source_id):
+    def dataset_files(self, source_id, **kwargs):
+        return self._result
+
+    def dataset_sample(self, source_id, **kwargs):
         return self._result
 
 

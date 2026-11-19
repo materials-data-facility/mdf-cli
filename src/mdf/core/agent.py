@@ -20,8 +20,10 @@ Examples:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
+import stat
 import tempfile
 import time
 import zipfile
@@ -32,7 +34,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from mdf.core.manifest import load_manifest, save_manifest, init_manifest
-from mdf.core.submission import build_submission
+from mdf.core.submission import _iter_uploadable_files, build_submission
 from mdf.core.validation import validate_manifest
 from mdf.core.backend_client import BackendClient, _api_url_for_service
 from mdf.extractors.registry import discover_metadata
@@ -124,6 +126,91 @@ def _extract_doi(s: str) -> Optional[str]:
     return m.group(1).rstrip("/") if m else None
 
 
+def _call_get_card(
+    client: Any,
+    source_id: str,
+    *,
+    version: Optional[str] = None,
+    track: Optional[bool] = None,
+) -> Any:
+    """Call ``client.get_card`` passing ``track`` when the client supports it."""
+    kwargs: Dict[str, Any] = {}
+    if version is not None:
+        kwargs["version"] = version
+    if track is not None:
+        try:
+            sig = inspect.signature(client.get_card)
+            if "track" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["track"] = track
+        except (TypeError, ValueError):
+            pass
+    return client.get_card(source_id, **kwargs)
+
+
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _validate_rel_parts(rel_path: str) -> List[str]:
+    """Validate a relative path string and return safe path components.
+
+    Rejects empty/whitespace paths, null bytes, absolute or UNC paths, Windows
+    drive prefixes, and ``..`` traversal segments.
+    """
+    if not isinstance(rel_path, str) or not rel_path or not rel_path.strip():
+        raise ValueError(f"Unsafe or empty relative path: {rel_path!r}")
+    if "\x00" in rel_path:
+        raise ValueError(f"Unsafe null byte in path: {rel_path!r}")
+    if rel_path.startswith(("/", "\\")) or _WINDOWS_DRIVE_RE.match(rel_path):
+        raise ValueError(f"Refusing absolute or drive-qualified path: {rel_path!r}")
+    raw_parts = rel_path.replace("\\", "/").split("/")
+    parts: List[str] = []
+    for part in raw_parts:
+        if part == "..":
+            raise ValueError(f"Refusing path traversal segment '..' in '{rel_path}'")
+        if part in ("", "."):
+            continue
+        if _WINDOWS_DRIVE_RE.match(part):
+            raise ValueError(f"Refusing drive-qualified segment in '{rel_path}'")
+        parts.append(part)
+    if not parts:
+        raise ValueError(f"Unsafe or empty relative path: {rel_path!r}")
+    return parts
+
+
+def _safe_join(base_dir: Path, rel_path: str) -> Path:
+    """Join ``rel_path`` under ``base_dir``, blocking traversal and escaping symlinks.
+
+    Checks every intermediate parent component and the final path so neither
+    ``..`` segments nor existing symlinks inside ``base_dir`` can escape
+    ``base_dir.resolve()``.
+    """
+    parts = _validate_rel_parts(rel_path)
+    base_resolved = base_dir.resolve()
+    cur = base_dir
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            try:
+                target = cur.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"Refusing unresolvable symlink '{cur}'") from exc
+            if not target.is_relative_to(base_resolved):
+                raise ValueError(
+                    f"Refusing to follow symlink '{cur}' pointing outside '{base_dir}'"
+                )
+    try:
+        dest_resolved = cur.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Refusing unresolvable path '{rel_path}'") from exc
+    if not dest_resolved.is_relative_to(base_resolved) or dest_resolved == base_resolved:
+        raise ValueError(
+            f"Refusing to write unsafe path '{rel_path}' outside '{base_dir}'"
+        )
+    return cur
+
+
 def _resolve_doi(client: Any, doi: str) -> Optional[str]:
     """Resolve a DOI to a source_id by searching the backend.
 
@@ -147,7 +234,7 @@ def _resolve_doi(client: Any, doi: str) -> Optional[str]:
     suffix = doi.split("/", 1)[-1] if "/" in doi else None
     if suffix:
         try:
-            card = client.get_card(suffix)
+            card = _call_get_card(client, suffix, track=False)
             if card.get("card", {}).get("source_id") or card.get("source_id"):
                 return suffix
         except Exception:
@@ -155,6 +242,8 @@ def _resolve_doi(client: Any, doi: str) -> Optional[str]:
 
     return None
 _ZIP_MAX_TOTAL_BYTES = 12 * 1024 * 1024 * 1024  # 12 GB
+_ZIP_MAX_FILES = 100_000
+_ZIP_EXTRACT_CHUNK_SIZE = 1024 * 1024  # 1 MB
 _INSECURE_SSL_WARNING_EMITTED = False
 
 
@@ -266,17 +355,7 @@ def _create_zip_archive(
     total_size = 0
 
     for dir_path, prefix in local_dirs:
-        for file_path in sorted(dir_path.rglob("*")):
-            if not file_path.is_file():
-                continue
-            # Symlink safety: skip if target resolves outside the source dir
-            if file_path.is_symlink():
-                try:
-                    resolved = file_path.resolve()
-                    if not str(resolved).startswith(str(dir_path.resolve())):
-                        continue
-                except (OSError, ValueError):
-                    continue
+        for file_path in _iter_uploadable_files(dir_path):
             relative = file_path.relative_to(dir_path)
             arcname = f"{prefix}/{relative}" if prefix else str(relative)
             total_size += file_path.stat().st_size
@@ -354,6 +433,13 @@ def _upload_local_files(
     # First pass: collect all files to upload and the directories they need
     upload_plan: List[tuple[Path, str]] = []  # (local_file, dest_path)
     needed_dirs: set[str] = set()
+    loose_files: List[Path] = []
+
+    def _add_needed_dirs(dest_path: str) -> None:
+        parent = str(PurePosixPath(dest_path).parent)
+        while parent and parent != upload_prefix and parent != "/":
+            needed_dirs.add(parent)
+            parent = str(PurePosixPath(parent).parent)
 
     for source in data_sources:
         if source.startswith(("globus://", "https://", "http://", "stream://")):
@@ -368,19 +454,42 @@ def _upload_local_files(
         if local_path.is_dir():
             prefix = local_path.name if dir_count > 1 else ""
             local_dirs.append((local_path.resolve(), prefix))
-            for file_path in sorted(local_path.rglob("*")):
-                if file_path.is_file():
-                    relative = file_path.relative_to(local_path)
-                    dest_path = f"{upload_prefix}/{relative}"
-                    upload_plan.append((file_path, dest_path))
-                    # Collect all ancestor directories under upload_prefix
-                    parent = str(PurePosixPath(dest_path).parent)
-                    while parent and parent != upload_prefix and parent != "/":
-                        needed_dirs.add(parent)
-                        parent = str(PurePosixPath(parent).parent)
+            for file_path in _iter_uploadable_files(local_path):
+                relative = file_path.relative_to(local_path)
+                dest_path = f"{upload_prefix}/{PurePosixPath(*relative.parts)}"
+                upload_plan.append((file_path, dest_path))
+                _add_needed_dirs(dest_path)
         else:
-            dest_path = f"{upload_prefix}/{local_path.name}"
-            upload_plan.append((local_path, dest_path))
+            loose_files.append(local_path)
+
+    # Individual files (plain file sources, or a DataSource's include/exclude
+    # matches) keep their layout relative to their deepest common directory.
+    # Flattening them to bare names made data/x/run.csv and data/y/run.csv
+    # both upload to {prefix}/run.csv, so one silently overwrote the other.
+    if len(loose_files) == 1:
+        loose_base = loose_files[0].parent
+    elif loose_files:
+        loose_base = Path(os.path.commonpath([str(p.parent) for p in loose_files]))
+    for local_path in loose_files:
+        relative = local_path.relative_to(loose_base)
+        dest_path = f"{upload_prefix}/{PurePosixPath(*relative.parts)}"
+        upload_plan.append((local_path, dest_path))
+        _add_needed_dirs(dest_path)
+
+    # Never let two local files land on the same remote path: the second PUT
+    # would silently replace the first. Fail before anything is uploaded.
+    dest_owners: Dict[str, Path] = {}
+    collisions: List[str] = []
+    for file_path, dest_path in upload_plan:
+        prior = dest_owners.setdefault(dest_path, file_path)
+        if prior != file_path:
+            collisions.append(f"{prior} and {file_path} -> {dest_path[len(upload_prefix) + 1:]}")
+    if collisions:
+        raise RuntimeError(
+            "Refusing to upload: these local files would overwrite each other on MDF:\n"
+            + "\n".join(collisions)
+            + "\nRename one of them or restructure the data sources."
+        )
 
     # Create all needed directories on the collection (shallowest first)
     if transfer_token and (upload_plan or local_dirs):
@@ -677,6 +786,8 @@ def _resolve_globus_files(
             )
         else:
             # Per-file URI
+            if "\x00" in path or ".." in path.replace("\\", "/").split("/"):
+                raise ValueError(f"Unsafe path traversal in Globus URI: '{source}'")
             https_url = f"{_MDF_HTTPS_BASE}{path}"
             # Extract relative path: strip common upload prefixes
             # e.g. /mdf_open/source_id/subdir/file.csv → subdir/file.csv
@@ -685,6 +796,7 @@ def _resolve_globus_files(
                 rel = "/".join(parts[2:])
             else:
                 rel = parts[-1] if parts else path.lstrip("/")
+            rel = "/".join(_validate_rel_parts(rel))
             results.append((https_url, rel))
 
     return ResolvedFiles(files=results, https_sources=https_sources, unsupported=unsupported)
@@ -721,6 +833,15 @@ def _ls_recursive(
     for entry in listing:
         entry_type = entry.get("type", entry.get("DATA_TYPE", ""))
         name = entry.get("name", "")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in (".", "..")
+            or "/" in name
+            or "\\" in name
+            or "\x00" in name
+        ):
+            raise ValueError(f"Unsafe remote directory entry name: {name!r}")
         full_path = f"{dir_path}{name}" if dir_path.endswith("/") else f"{dir_path}/{name}"
 
         if entry_type == "dir":
@@ -732,6 +853,7 @@ def _ls_recursive(
             https_url = f"{_MDF_HTTPS_BASE}{full_path}"
             # Relative path from the base directory
             rel = full_path[len(base_path):].lstrip("/")
+            rel = "/".join(_validate_rel_parts(rel))
             results.append((https_url, rel))
             if on_progress:
                 on_progress(len(results))
@@ -1617,7 +1739,7 @@ class MDFAgent:
                 source_id = resolved_id
 
         try:
-            card_resp = client.get_card(source_id, version=version)
+            card_resp = _call_get_card(client, source_id, version=version, track=False)
         except Exception as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
             if status in (401, 403):
@@ -1729,19 +1851,82 @@ class MDFAgent:
                 progress_callback=progress_callback,
             )
             with zipfile.ZipFile(tmp_path) as zf:
-                members = zf.namelist()
+                infos = zf.infolist()
+                if len(infos) > _ZIP_MAX_FILES:
+                    raise RuntimeError(
+                        f"Refusing to extract zip archive: {len(infos)} entries exceeds "
+                        f"limit of {_ZIP_MAX_FILES}"
+                    )
                 if stage_callback:
-                    stage_callback("extracting_archive", {"files_count": len(members), "path": str(out)})
-                # Guard against Zip-Slip: reject members that resolve outside `out`.
-                out_resolved = out.resolve()
-                for member in members:
-                    target = (out / member).resolve()
-                    if target != out_resolved and out_resolved not in target.parents:
+                    stage_callback("extracting_archive", {"files_count": len(infos), "path": str(out)})
+
+                # Pre-validate every member before writing anything: Zip-Slip,
+                # embedded symlinks, and declared uncompressed size caps.
+                declared_total = 0
+                extract_plan: List[Tuple[zipfile.ZipInfo, Optional[Path]]] = []
+                for info in infos:
+                    mode = info.external_attr >> 16
+                    if stat.S_ISLNK(mode):
                         raise RuntimeError(
-                            f"Refusing to extract unsafe path '{member}' outside the output directory"
+                            f"Refusing to extract symlink entry '{info.filename}' from zip archive"
                         )
-                zf.extractall(out)
-                file_count = len(members)
+                    declared_total += max(0, info.file_size)
+                    if declared_total > _ZIP_MAX_TOTAL_BYTES:
+                        raise RuntimeError(
+                            f"Refusing to extract zip archive: declared uncompressed size "
+                            f"exceeds limit of {_ZIP_MAX_TOTAL_BYTES} bytes"
+                        )
+                    member = info.filename
+                    if info.is_dir():
+                        stripped = member.rstrip("/\\")
+                        if not stripped or stripped == ".":
+                            extract_plan.append((info, None))
+                            continue
+                        try:
+                            target = _safe_join(out, stripped)
+                        except ValueError as exc:
+                            raise RuntimeError(
+                                f"Refusing to extract unsafe path '{member}' outside the output directory"
+                            ) from exc
+                        extract_plan.append((info, target))
+                    else:
+                        try:
+                            target = _safe_join(out, member)
+                        except ValueError as exc:
+                            raise RuntimeError(
+                                f"Refusing to extract unsafe path '{member}' outside the output directory"
+                            ) from exc
+                        extract_plan.append((info, target))
+
+                # Extract member-by-member, enforcing the byte cap on actual
+                # decompressed bytes to defeat spoofed zip headers (zip bombs).
+                actual_written = 0
+                for info, target in extract_plan:
+                    if target is None:
+                        continue
+                    if info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    # Re-check parent/target containment right before writing
+                    target = _safe_join(out, info.filename)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        with zf.open(info, "r") as src, open(target, "wb") as dst:
+                            while True:
+                                chunk = src.read(_ZIP_EXTRACT_CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                actual_written += len(chunk)
+                                if actual_written > _ZIP_MAX_TOTAL_BYTES:
+                                    raise RuntimeError(
+                                        f"Refusing to extract zip archive: actual uncompressed "
+                                        f"size exceeds limit of {_ZIP_MAX_TOTAL_BYTES} bytes"
+                                    )
+                                dst.write(chunk)
+                    except Exception:
+                        target.unlink(missing_ok=True)
+                        raise
+                file_count = len(infos)
         finally:
             tmp_path.unlink(missing_ok=True)
 
@@ -1781,7 +1966,7 @@ class MDFAgent:
 
         def _download_one(item: Tuple[str, str]) -> None:
             https_url, rel_path = item
-            dest = out / rel_path
+            dest = _safe_join(out, rel_path)
 
             def _cb(fname: str, sent: int, total: int) -> None:
                 if progress_callback:
@@ -1942,7 +2127,10 @@ class MDFAgent:
 
         # Determine output directory
         if not output_dir:
-            safe_name = re.sub(r"[^\w\-.]", "_", metadata.get("title", "import")[:60])
+            raw_title = str(metadata.get("title") or "import")[:60]
+            safe_name = re.sub(r"[^\w\-.]", "_", raw_title).lstrip(".")
+            if not safe_name or safe_name in (".", ".."):
+                safe_name = "import"
             output_dir = safe_name
 
         out = Path(output_dir)
@@ -1960,13 +2148,21 @@ class MDFAgent:
         with httpx.Client(timeout=timeout) as client:
             for finfo in file_urls:
                 url = finfo.get("url", "")
+                if not isinstance(url, str) or not url.lower().startswith("https://"):
+                    raise ValueError(
+                        f"Refusing to download non-HTTPS URL '{url}': only https:// URLs are supported"
+                    )
                 filename = finfo.get("filename", url.rsplit("/", 1)[-1])
-                dest = out / filename
+                dest = _safe_join(out, filename)
                 dest.parent.mkdir(parents=True, exist_ok=True)
 
                 total = finfo.get("size", 0)
                 with client.stream("GET", url) as resp:
                     resp.raise_for_status()
+                    if resp.url and not str(resp.url).lower().startswith("https://"):
+                        raise ValueError(
+                            f"Refusing non-HTTPS redirect to '{resp.url}'"
+                        )
                     total = int(resp.headers.get("content-length", total))
                     received = 0
                     with open(dest, "wb") as f:
@@ -1988,7 +2184,7 @@ class MDFAgent:
                 authors.append(ConfigAuthor(
                     name=a.get("name", "Unknown"),
                     orcid=a.get("orcid"),
-                    affiliations=a.get("affiliations"),
+                    affiliations=a.get("affiliations") or [],
                 ))
             else:
                 authors.append(ConfigAuthor(name=str(a)))

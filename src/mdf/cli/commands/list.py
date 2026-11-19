@@ -52,6 +52,9 @@ def list_datasets(
     show_all: bool = typer.Option(
         False, "--all", help="Include older versions and deleted/withdrawn records"
     ),
+    start_key: Optional[str] = typer.Option(
+        None, "--start-key", help="Resume cursor from a previous `mdf list --json` response's next_key"
+    ),
     service: ServiceOpt = None,
     api_url: ApiUrlOpt = None,
     token: TokenOpt = None,
@@ -98,12 +101,12 @@ def list_datasets(
         filtered_submissions: List[tuple] = []
         first_result: Optional[Dict[str, Any]] = None
         result: Dict[str, Any] = {}
-        start_key: Optional[str] = None
+        cursor: Optional[str] = start_key
         # The cursor a caller may resume from. It only moves past a page once that
         # page has been read to the end: handing back the *next* page's cursor
         # after stopping mid-page would permanently skip the records we never
         # looked at.
-        resume_key: Optional[str] = None
+        resume_key: Optional[str] = start_key
         partial_page = False
         # Set when a page request fails. Pages already collected are real data, but
         # the listing is then incomplete and must never exit 0.
@@ -112,11 +115,14 @@ def list_datasets(
 
         with api_spinner("Loading datasets..."):
             while True:
+                # Keep `include_counts=True` consistent across every page so
+                # counts-mode pagination cursors (`counts_offset`) never clash
+                # with non-counts DynamoDB/SQLite cursors on subsequent pages.
                 result = client.submissions(
                     status=status_filter or None,
                     limit=page_size,
-                    start_key=start_key,
-                    include_counts=(pages == 0),
+                    start_key=cursor,
+                    include_counts=True,
                 )
                 if first_result is None:
                     first_result = result
@@ -160,12 +166,12 @@ def list_datasets(
                     # `--limit` filled up part-way through a page. Resume from the
                     # START of this page: re-reading a record is recoverable,
                     # skipping one is not.
-                    resume_key = start_key
+                    resume_key = cursor
                     partial_page = True
                     break
-                start_key = result.get("next_key")
-                resume_key = start_key
-                if not start_key or len(filtered_submissions) >= limit or pages >= _LIST_MAX_PAGES:
+                cursor = result.get("next_key")
+                resume_key = cursor
+                if not cursor or len(filtered_submissions) >= limit or pages >= _LIST_MAX_PAGES:
                     break
 
     collected = [sub for sub, _mdata in filtered_submissions]

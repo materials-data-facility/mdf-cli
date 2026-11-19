@@ -226,7 +226,10 @@ class TestJsonFailurePathsExitNonZero:
     def test_show_files_missing_profile_stays_an_empty_state(self, monkeypatch):
         # A migrated record with no generated profile is expected, not a failure.
         class Client(FakeClient):
-            def dataset_preview(self, source_id):
+            def dataset_files(self, source_id, **kwargs):
+                return ApiResult({"detail": "No profile found"}, status_code=404)
+
+            def dataset_preview(self, source_id, **kwargs):
                 return ApiResult({"detail": "No profile found"}, status_code=404)
 
         client = Client(ApiResult({"success": True, "card": {"source_id": "migrated_v1"}}, status_code=200))

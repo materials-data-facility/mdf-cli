@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import webbrowser
 from pathlib import Path
 from typing import List, Optional
@@ -9,7 +10,7 @@ from typing import List, Optional
 import typer
 from rich.markup import escape
 
-from mdf.core.backend_client import BackendClient
+from mdf.core.backend_client import BackendClient, site_url_for
 from mdf.core.config import resolve_service
 from mdf.cli import theme
 from mdf.cli.options import ApiUrlOpt, DevUserOpt, JsonOpt, ServiceOpt, TokenOpt, open_client
@@ -181,17 +182,32 @@ def open_dataset(
     with open_client(api_url=api_url, token=token, service=resolved, dev_user=dev_user) as client:
         source_id = _resolve_identifier_with_notice(client, source_id, json_mode=url)
         with api_spinner("Loading dataset..."):
-            result = client.get_card(source_id, version=version)
+            card_kwargs = {"version": version}
+            try:
+                sig = inspect.signature(client.get_card)
+                if "track" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    card_kwargs["track"] = False
+            except (TypeError, ValueError):
+                pass
+            result = client.get_card(source_id, **card_kwargs)
 
     if not is_success(result):
         require_success(result, error_prefix="Open failed")
 
     card = result.get("card", {})
+    canonical_id = card.get("source_id") or source_id
     doi = card.get("doi")
-    if doi:
+    # Staging mints DataCite test DOIs (10.23677/...) that do not resolve on doi.org.
+    is_test_doi = bool(doi and str(doi).strip().startswith("10.23677/"))
+    site = site_url_for(resolved, api_url)
+    if doi and not is_test_doi and resolved.strip().lower() != "staging":
         target_url = f"https://doi.org/{doi}"
+    elif site:
+        target_url = f"{site}/detail/{canonical_id}"
     else:
-        target_url = f"https://materialsdatafacility.org/datasets/{source_id}"
+        target_url = f"https://materialsdatafacility.org/detail/{canonical_id}"
 
     if url:
         # `--url` is machine output: the URL is the whole payload on stdout.
@@ -211,8 +227,13 @@ def is_missing_profile(result: dict) -> bool:
     return status_code_of(result) == 404 and "profile" in text
 
 
+def render_sample(result: dict, source_id: str) -> None:
+    """Render ``GET /preview/{id}/sample`` (tabular rows or text preview lines) for humans."""
+    render_files(result, source_id, sample=True)
+
+
 def render_files(result: dict, source_id: str, *, sample: bool = False) -> None:
-    """Render ``GET /preview/{id}`` (file list) or ``/preview/{id}/sample`` for humans."""
+    """Render ``GET /preview/{id}/files`` (or ``/preview/{id}``) or ``/preview/{id}/sample`` for humans."""
     if is_missing_profile(result):
         console.print()
         console.print(theme.empty_panel(
@@ -223,12 +244,16 @@ def render_files(result: dict, source_id: str, *, sample: bool = False) -> None:
         ))
         return
     if not is_success(result):
-        require_success(result, error_prefix="Could not load the file list")
+        require_success(
+            result,
+            error_prefix="Could not load sample data" if sample else "Could not load the file list",
+        )
 
     if sample:
-        rows = result.get("rows") or result.get("data", [])
-        columns = result.get("columns", [])
-        if not rows:
+        rows = result.get("sample_rows") or result.get("rows") or result.get("data") or []
+        preview_lines = result.get("preview_lines") or []
+        columns = result.get("columns") or []
+        if not rows and not preview_lines:
             console.print()
             console.print(theme.empty_panel(
                 "No sample data available.",
@@ -236,25 +261,34 @@ def render_files(result: dict, source_id: str, *, sample: bool = False) -> None:
                 hints=[f"list the files instead: `mdf show {source_id} --files`"],
             ))
             return
-        if not columns and rows:
-            first = rows[0]
-            if isinstance(first, dict):
-                columns = list(first.keys())
-        console.print(f"\n[bold]Sample[/bold] [secondary]({len(rows)} rows)[/secondary]\n")
-        table = theme.table()
-        for col in columns[:10]:
-            table.add_column(escape(str(col)), max_width=30)
-        for row in rows[:20]:
-            if isinstance(row, dict):
-                table.add_row(*[escape(str(row.get(c, ""))[:30]) for c in columns[:10]])
-            elif isinstance(row, (list, tuple)):
-                table.add_row(*[escape(str(v)[:30]) for v in row[:10]])
-        console.print(table)
-        if len(rows) > 20:
-            console.print(f"[secondary]... and {len(rows) - 20} more rows[/secondary]")
+        if rows:
+            if not columns:
+                first = rows[0]
+                if isinstance(first, dict):
+                    columns = list(first.keys())
+            console.print(f"\n[bold]Sample[/bold] [secondary]({len(rows)} rows)[/secondary]\n")
+            table = theme.table()
+            for col in columns[:10]:
+                table.add_column(escape(str(col)), max_width=30)
+            for row in rows[:20]:
+                if isinstance(row, dict):
+                    table.add_row(*[escape(str(row.get(c, ""))[:30]) for c in columns[:10]])
+                elif isinstance(row, (list, tuple)):
+                    table.add_row(*[escape(str(v)[:30]) for v in row[:10]])
+            console.print(table)
+            if len(rows) > 20:
+                console.print(f"[secondary]... and {len(rows) - 20} more rows[/secondary]")
+            return
+
+        shown_lines = [escape(str(line)) for line in preview_lines[:20]]
+        console.print(f"\n[bold]Sample[/bold] [secondary]({len(preview_lines)} lines)[/secondary]\n")
+        console.print(theme.panel("\n".join(shown_lines), title="Preview"))
+        if len(preview_lines) > 20:
+            console.print(f"[secondary]... and {len(preview_lines) - 20} more lines[/secondary]")
         return
 
-    files = result.get("files", result.get("data_sources", []))
+    profile = result.get("profile") if isinstance(result.get("profile"), dict) else {}
+    files = result.get("files") or profile.get("files") or result.get("data_sources") or []
     if not files:
         console.print()
         console.print(theme.empty_panel("No file information available.", title="no files"))
@@ -269,12 +303,16 @@ def render_files(result: dict, source_id: str, *, sample: bool = False) -> None:
             table.add_row(escape(str(f)), "", "")
             continue
         name = f.get("filename") or f.get("name") or f.get("path", "?")
-        size = f.get("size") or f.get("length", "")
-        if isinstance(size, (int, float)) and size > 0:
-            size = _human_size(size)
+        raw_size = f.get("size_bytes")
+        if raw_size is None:
+            raw_size = f.get("size")
+        if raw_size is None:
+            raw_size = f.get("length")
+        if isinstance(raw_size, (int, float)) and raw_size >= 0:
+            size = _human_size(raw_size)
         else:
-            size = str(size) if size else "—"
-        ftype = f.get("mime_type") or f.get("type") or "—"
+            size = str(raw_size) if raw_size else "—"
+        ftype = f.get("content_type") or f.get("format") or f.get("mime_type") or f.get("type") or "—"
         table.add_row(escape(str(name)), escape(str(size)), escape(str(ftype)))
     console.print(table)
 
@@ -461,6 +499,7 @@ def edit(
         raise typer.Exit(code=EXIT_USAGE)
 
     with open_client(public=False, api_url=api_url, token=token, service=resolved, dev_user=dev_user) as client:
+        source_id = _resolve_identifier_with_notice(client, source_id, json_mode=json_output)
         with api_spinner("Editing metadata..."):
             result = client.edit_metadata(source_id, version=version, **fields)
 

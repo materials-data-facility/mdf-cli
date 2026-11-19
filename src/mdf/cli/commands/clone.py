@@ -222,7 +222,10 @@ def clone(
 
     agent = MDFAgent()
 
-    resolved_token = token or os.environ.get("MDF_CONNECT_TOKEN")
+    # Only an explicit --token is passed down. MDF_CONNECT_TOKEN is picked up
+    # by BackendClient.authenticated(), which refuses to send it to an API URL
+    # that is not a known MDF service; resolving it here would bypass that gate.
+    resolved_token = token
     resolved_dev_user = dev_user or os.environ.get("MDF_DEV_USER_ID")
 
     # Default output dir: ./{source_id} — use the last path component of a DOI
@@ -306,11 +309,8 @@ def clone(
             hint="try `mdf clone <id> --transfer` for cross-endpoint / Globus-only datasets",
         )
 
-    if json_output:
-        emit_json_result(result, {"plan": plan, "result": result}, extra={"plan": plan, "result": result})
-        return
-
-    if derive:
+    derived_manifest_path: Optional[str] = None
+    if derive and result.get("success"):
         from mdf.models.config import DerivedFrom
 
         derive_root = Path(output_dir).resolve()
@@ -323,4 +323,13 @@ def clone(
             DerivedFrom(source_id=result.get("resolved_source_id") or source_id, relationship="derived")
         ]
         derive_agent.save_manifest()
+        derived_manifest_path = str(derive_root / "mdf.yaml")
+
+    if json_output:
+        payload: Dict[str, Any] = {"plan": plan, "result": result}
+        if derived_manifest_path:
+            payload["derived_manifest"] = derived_manifest_path
+        emit_json_result(result, payload, extra=payload)
+        return
+
     _render_clone_result(result, derive=derive)

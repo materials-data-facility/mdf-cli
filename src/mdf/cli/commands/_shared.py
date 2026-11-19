@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import time
@@ -17,6 +18,7 @@ from mdf.cli.formatting import (
     EXIT_ERROR,
     EXIT_USAGE,
     console,
+    error_envelope,
     fail_auth_required,
     format_status_badge,
     json_fail,
@@ -76,6 +78,17 @@ def _render_preflight(preflight: Dict[str, Any], title: str = "Preflight") -> No
         "Destination",
         detail=f"{escape(str(service))} · {escape(str(target))}",
     )
+    visibility = preflight.get("visibility")
+    if isinstance(visibility, dict):
+        vis_mode = visibility.get("mode", "public")
+        vis_label = visibility.get("label") or vis_mode
+        vis_state = "err" if vis_mode == "invalid" else ("active" if visibility.get("defaulted") else "ok")
+        theme.add_check(
+            checks,
+            vis_state,
+            "Visibility",
+            detail=escape(str(vis_label)),
+        )
     console.print(checks)
 
     if sources:
@@ -251,6 +264,19 @@ def _render_status_details(result: Dict[str, Any], lookup_id: str) -> None:
 
 
 
+def _call_status(client: Any, lookup_id: str, version: Optional[str]) -> Dict[str, Any]:
+    if version is not None:
+        try:
+            sig = inspect.signature(client.status)
+            if "version" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return client.status(lookup_id, version=version)
+        except (TypeError, ValueError):
+            pass
+    return client.status(lookup_id)
+
+
 def _watch_submission(
     lookup_id: str,
     interval: int,
@@ -259,6 +285,7 @@ def _watch_submission(
     api_url: Optional[str],
     token: Optional[str],
     dev_user: Optional[str],
+    version: Optional[str] = None,
     json_output: bool = False,
     announce: bool = True,
     stop_on_statuses: Optional[set[str]] = None,
@@ -267,73 +294,154 @@ def _watch_submission(
     start = time.monotonic()
 
     if announce and not json_output:
+        ver_label = f" [secondary]v{escape(str(version))}[/secondary]" if version else ""
         console.print(
-            f"\n[bold]Watching[/bold] {theme.ident(lookup_id)} "
+            f"\n[bold]Watching[/bold] {theme.ident(lookup_id)}{ver_label} "
             f"[secondary](poll every {interval}s, timeout {timeout}s)[/secondary]\n"
         )
 
-    while True:
-        elapsed = time.monotonic() - start
-        if elapsed > timeout:
-            if json_output:
-                print(json.dumps({"source_id": lookup_id, "status": "timeout", "elapsed": round(elapsed)}))
-            else:
-                console.print()
-                console.print(
-                    theme.error_panel(
-                        f"Timeout after {timeout}s",
-                        title="Watch stopped",
-                        border="yellow",
-                        detail="the submission is still in the queue; watching just gave up waiting.",
-                        hint=f"check again with `mdf status {lookup_id}`",
+    with open_client(public=False, api_url=api_url, token=token, service=service, dev_user=dev_user) as client:
+        while True:
+            elapsed = time.monotonic() - start
+            if elapsed > timeout:
+                if json_output:
+                    print(
+                        json.dumps(
+                            error_envelope(
+                                kind="network",
+                                message=f"Timeout after {timeout}s",
+                                hint=f"check again with `mdf status {lookup_id}`",
+                                extra={
+                                    "source_id": lookup_id,
+                                    "status": "timeout",
+                                    "elapsed": round(elapsed),
+                                },
+                            )
+                        )
                     )
-                )
-            return 1
+                else:
+                    console.print()
+                    console.print(
+                        theme.error_panel(
+                            f"Timeout after {timeout}s",
+                            title="Watch stopped",
+                            border="yellow",
+                            detail="the submission is still in the queue; watching just gave up waiting.",
+                            hint=f"check again with `mdf status {lookup_id}`",
+                        )
+                    )
+                return 1
 
-        try:
-            with open_client(public=False, api_url=api_url, token=token, service=service, dev_user=dev_user) as client:
-                result = client.status(lookup_id)
-        except AuthRequired:
-            raise
-        except Exception as exc:
-            if json_output:
-                print(json.dumps({"source_id": lookup_id, "error": str(exc), "elapsed": round(elapsed)}))
-            else:
+            try:
+                result = _call_status(client, lookup_id, version)
+            except AuthRequired:
+                raise
+            except Exception as exc:
+                if json_output:
+                    print(
+                        json.dumps(
+                            error_envelope(
+                                kind="network",
+                                message=str(exc),
+                                hint=f"retrying in {interval}s",
+                                extra={
+                                    "source_id": lookup_id,
+                                    "elapsed": round(elapsed),
+                                },
+                            )
+                        )
+                    )
+                else:
+                    console.print(
+                        f"  {theme.mark('active', 'Error:', style='warn')} {escape(str(exc))} "
+                        f"[hint](retrying in {interval}s)[/hint]"
+                    )
+                time.sleep(interval)
+                continue
+
+            sub = result.get("submission") or result
+            st = sub.get("status", "unknown")
+
+            if stop_on_statuses and st in stop_on_statuses:
+                if json_output:
+                    print(
+                        json.dumps(
+                            {
+                                "success": True,
+                                "source_id": lookup_id,
+                                "status": st,
+                                "elapsed": round(elapsed),
+                                "submission": sub,
+                            }
+                        )
+                    )
+                else:
+                    console.print(
+                        f"  {format_status_badge(st)}  [secondary]({round(elapsed)}s)[/secondary]"
+                    )
+                    console.print()
+                    _render_status_details(result, lookup_id)
+                return 0
+
+            if st in terminal_states:
+                if json_output:
+                    if st == "published":
+                        print(
+                            json.dumps(
+                                {
+                                    "success": True,
+                                    "source_id": lookup_id,
+                                    "status": st,
+                                    "elapsed": round(elapsed),
+                                    "submission": sub,
+                                }
+                            )
+                        )
+                        return 0
+                    print(
+                        json.dumps(
+                            error_envelope(
+                                kind="unknown",
+                                message=f"Submission reached terminal state: {st}",
+                                hint=f"inspect details with `mdf status {lookup_id}`",
+                                extra={
+                                    "source_id": lookup_id,
+                                    "status": st,
+                                    "elapsed": round(elapsed),
+                                    "submission": sub,
+                                },
+                            )
+                        )
+                    )
+                    return 1
                 console.print(
-                    f"  {theme.mark('active', 'Error:', style='warn')} {escape(str(exc))} "
-                    f"[hint](retrying in {interval}s)[/hint]"
+                    f"  {format_status_badge(st)}  [secondary]({round(elapsed)}s)[/secondary]"
                 )
-            time.sleep(interval)
-            continue
-
-        sub = result.get("submission") or result
-        st = sub.get("status", "unknown")
-
-        if json_output:
-            print(json.dumps({"source_id": lookup_id, "status": st, "elapsed": round(elapsed)}))
-        else:
-            console.print(
-                f"  {format_status_badge(st)}  [secondary]({round(elapsed)}s)[/secondary]"
-            )
-
-        if stop_on_statuses and st in stop_on_statuses:
-            if not json_output:
                 console.print()
                 _render_status_details(result, lookup_id)
-            return 0
+                if st == "published":
+                    console.print(f"\n[ok.bold]{theme.SPARKLE} Done![/ok.bold]")
+                    return 0
+                console.print(f"\n{theme.mark('err', f'Terminal state: {escape(str(st))}')}")
+                return 1
 
-        if st in terminal_states:
             if json_output:
-                return 0 if st == "published" else 1
-            console.print()
-            _render_status_details(result, lookup_id)
-            if st == "published":
-                console.print(f"\n[ok.bold]{theme.SPARKLE} Done![/ok.bold]")
-                return 0
-            console.print(f"\n{theme.mark('err', f'Terminal state: {escape(str(st))}')}")
-            return 1
+                print(
+                    json.dumps(
+                        {
+                            "success": True,
+                            "source_id": lookup_id,
+                            "status": st,
+                            "elapsed": round(elapsed),
+                        }
+                    )
+                )
+            else:
+                console.print(
+                    f"  {format_status_badge(st)}  [secondary]({round(elapsed)}s)[/secondary]"
+                )
 
-        time.sleep(interval)
+            time.sleep(interval)
 
 
 

@@ -6,12 +6,14 @@ discover, inspect and cite MDF datasets without a browser.
 
 Tools provided (all read-only):
 
-- ``search_datasets``   — keyword/browse search with facet filters
+- ``search_datasets``   — keyword/browse search with facet filters and pagination
 - ``get_dataset_card``  — one dataset's metadata card (agent format when available)
-- ``get_citation``      — APA / BibTeX / RIS citation
+- ``get_citation``      — APA / BibTeX / RIS / DataCite XML citation
 - ``list_files``        — the dataset's file listing
 - ``get_sample``        — a small data sample (tabular head, structure)
-- ``get_versions``      — version history
+- ``get_versions``      — version history (paginated)
+- ``get_related``       — related datasets (shared authors or embedding similarity)
+- ``diff_versions``     — structured metadata diff between two versions
 - ``resolve_doi``       — DOI → MDF source_id
 
 Design notes:
@@ -40,6 +42,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import logging
 import sys
 import threading
@@ -78,7 +81,7 @@ _MAX_FACET_VALUES = 5
 _MAX_FILES = 200
 _MAX_SAMPLE_ROWS = 20
 
-CITATION_FORMATS = ("apa", "bibtex", "ris")
+CITATION_FORMATS = ("apa", "bibtex", "ris", "datacite")
 
 
 # ----------------------------------------------------------------------
@@ -247,6 +250,12 @@ def _tool(func):
     def wrapper(*args, **kwargs):
         try:
             return func(*args, **kwargs)
+        except ValueError as exc:
+            return _error(
+                "validation",
+                str(exc),
+                "check the arguments and try again",
+            )
         except Exception as exc:  # never let a traceback reach the wire
             logger.exception("MCP tool %s raised an unexpected error", func.__name__)
             return _error(
@@ -256,6 +265,19 @@ def _tool(func):
             )
 
     return wrapper
+
+
+def _call_with_track_false(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Pass ``track=False`` to ``fn`` when its signature accepts it."""
+    try:
+        sig = inspect.signature(fn)
+        if "track" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            kwargs["track"] = False
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, **kwargs)
 
 
 def _truncate(text: Any, limit: int) -> Optional[str]:
@@ -346,6 +368,7 @@ def _filter_field(name: str, example: str) -> Any:
 def search_datasets(
     query: Annotated[Optional[str], _QUERY] = None,
     limit: Annotated[int, _LIMIT] = 10,
+    offset: Annotated[int, Field(description="Pagination offset (0-based)", ge=0)] = 0,
     year: Annotated[Optional[List[str]], _filter_field("publication year", "2021")] = None,
     organization: Annotated[Optional[List[str]], _filter_field("organization", "MDF Open")] = None,
     author: Annotated[Optional[List[str]], _filter_field("author", "Ward, Logan")] = None,
@@ -362,7 +385,7 @@ def search_datasets(
     values, not fragments — read them off a previous result's ``facets``.
 
     Returns:
-        ``{"query", "total", "count", "datasets": [...], "facets": {...}}``, or
+        ``{"query", "total", "count", "offset", "datasets": [...], "facets": {...}}``, or
         an ``{"error": ...}`` payload.
     """
     from mdf.core.backend_client import BackendClient
@@ -378,6 +401,7 @@ def search_datasets(
         query=query,
         search_type="datasets",
         limit=limit,
+        offset=offset,
         sort=sort,
         year=year,
         organization=organization,
@@ -393,6 +417,7 @@ def search_datasets(
         "query": query,
         "total": result.get("total", len(hits)),
         "count": len(hits),
+        "offset": offset,
         "datasets": hits,
         "facets": _compact_facets(result.get("facets")),
     }
@@ -401,21 +426,34 @@ def search_datasets(
 def _card_payload(source_id: str, version: Optional[str]) -> Any:
     """Fetch a card, preferring the compact agent format when the API serves it.
 
-    ``BackendClient.get_card`` cannot pass ``format``, so the agent variant is
-    requested directly; a backend that does not know the parameter simply
-    returns the normal card (and one that rejects it falls back below).
+    Uses ``BackendClient.get_card(..., format="agent", track=False)`` so MCP
+    probes do not inflate human view counts and never bypass ``BackendClient``'s
+    public method contract. Falls back to the standard card if the backend
+    rejects ``format="agent"``.
     """
+    from mdf.core.backend_client import _encode_source_id
+
+    _encode_source_id(source_id)
     client = _get_client()
-    params: Dict[str, Any] = {"format": "agent"}
-    if version:
-        params["version"] = version
     try:
-        result = client._request("GET", f"/card/{source_id}", params=params)
-    except Exception:  # pragma: no cover - transport errors are already ApiResults
-        result = None
-    if result is not None and _is_success(result):
-        return result
-    return client.get_card(source_id, version=version)
+        sig = inspect.signature(client.get_card)
+        has_format = "format" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        has_format = False
+
+    result = None
+    if has_format:
+        try:
+            result = _call_with_track_false(
+                client.get_card, source_id, version=version, format="agent"
+            )
+        except Exception:  # pragma: no cover - transport errors are already ApiResults
+            result = None
+        if result is not None and _is_success(result):
+            return result
+    return _call_with_track_false(client.get_card, source_id, version=version)
 
 
 @_tool
@@ -451,7 +489,7 @@ def get_dataset_card(
 def get_citation(
     source_id: Annotated[str, _SOURCE_ID],
     format: Annotated[
-        str, Field(description="Citation format: 'apa', 'bibtex' or 'ris'")
+        str, Field(description="Citation format: 'apa', 'bibtex', 'ris', or 'datacite'")
     ] = "apa",
     version: Annotated[Optional[str], _VERSION] = None,
 ) -> Dict[str, Any]:
@@ -468,6 +506,9 @@ def get_citation(
             f"use one of: {', '.join(CITATION_FORMATS)}",
         )
 
+    from mdf.core.backend_client import _encode_source_id
+
+    _encode_source_id(source_id)
     result = _get_client().get_citation(source_id, format=requested, version=version)
     if not _is_success(result):
         return _api_error(result)
@@ -489,7 +530,10 @@ def list_files(source_id: Annotated[str, _SOURCE_ID]) -> Dict[str, Any]:
     Returns:
         the file listing (capped at 200 entries) or ``{"error": ...}``.
     """
-    result = _get_client().dataset_files(source_id)
+    from mdf.core.backend_client import _encode_source_id
+
+    _encode_source_id(source_id)
+    result = _call_with_track_false(_get_client().dataset_files, source_id)
     if not _is_success(result):
         return _preview_error(result, source_id)
     payload = _cap_list(result, "files", _MAX_FILES)
@@ -504,27 +548,118 @@ def get_sample(source_id: Annotated[str, _SOURCE_ID]) -> Dict[str, Any]:
     Use this to check the shape of the data before recommending a download.
 
     Returns:
-        the sample payload (row lists capped at 20) or ``{"error": ...}``.
+        the sample payload (row/line lists capped at 20) or ``{"error": ...}``.
     """
-    result = _get_client().dataset_sample(source_id)
+    from mdf.core.backend_client import _encode_source_id
+
+    _encode_source_id(source_id)
+    result = _call_with_track_false(_get_client().dataset_sample, source_id)
     if not _is_success(result):
         return _preview_error(result, source_id)
     payload = dict(result)
-    for key in ("rows", "sample", "records"):
+    for key in ("sample_rows", "preview_lines", "rows", "sample", "records"):
         payload = _cap_list(payload, key, _MAX_SAMPLE_ROWS)
     payload.setdefault("source_id", source_id)
     return payload
 
 
 @_tool
-def get_versions(source_id: Annotated[str, _SOURCE_ID]) -> Dict[str, Any]:
+def get_versions(
+    source_id: Annotated[str, _SOURCE_ID],
+    limit: Annotated[int, Field(description="Maximum number of versions to return", ge=1, le=100)] = 50,
+    offset: Annotated[int, Field(description="Pagination offset (0-based)", ge=0)] = 0,
+) -> Dict[str, Any]:
     """Get a dataset's version history (version, status, DOI, dates).
 
     Returns:
         ``{"source_id", "versions": [...], "total_count", "dataset_doi"}`` or
         ``{"error": ...}``.
     """
-    result = _get_client().versions(source_id)
+    from mdf.core.backend_client import _encode_source_id
+
+    _encode_source_id(source_id)
+    client = _get_client()
+    kwargs: Dict[str, Any] = {}
+    try:
+        sig = inspect.signature(client.versions)
+        has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "limit" in sig.parameters or has_var:
+            kwargs["limit"] = limit
+        if "offset" in sig.parameters or has_var:
+            kwargs["offset"] = offset
+    except (TypeError, ValueError):
+        pass
+    result = client.versions(source_id, **kwargs)
+    if not _is_success(result):
+        return _api_error(result)
+    payload = dict(result)
+    payload.setdefault("source_id", source_id)
+    return payload
+
+
+@_tool
+def get_related(
+    source_id: Annotated[str, _SOURCE_ID],
+    by: Annotated[
+        str,
+        Field(description="Relation type: 'author' (shared authors) or 'similar' (embedding similarity)"),
+    ] = "author",
+    limit: Annotated[int, _LIMIT] = 10,
+) -> Dict[str, Any]:
+    """Find datasets related to a given dataset by shared authors or embedding similarity.
+
+    Returns:
+        ``{"source_id", "by", "count", "results": [...]}`` or ``{"error": ...}``.
+    """
+    from mdf.core.backend_client import _encode_source_id
+
+    _encode_source_id(source_id)
+    mode = (by or "author").strip().lower()
+    if mode not in ("author", "similar"):
+        return _error(
+            "validation",
+            f"Unsupported relation type '{by}'",
+            "use 'author' or 'similar'",
+        )
+
+    client = _get_client()
+    if mode == "similar":
+        result = client.similar_by_embedding(source_id, limit=limit)
+    else:
+        result = client.related_by_author(source_id, limit=limit)
+    if not _is_success(result):
+        return _api_error(result)
+
+    payload = dict(result)
+    results = payload.get("results") or []
+    payload["source_id"] = payload.get("source_id", source_id)
+    payload["by"] = mode
+    payload["count"] = len(results) if isinstance(results, list) else 0
+    return payload
+
+
+@_tool
+def diff_versions(
+    source_id: Annotated[str, _SOURCE_ID],
+    from_version: Annotated[str, Field(description="Starting version string, e.g. '1.0'")],
+    to_version: Annotated[str, Field(description="Target version string, e.g. '1.1'")],
+) -> Dict[str, Any]:
+    """Get a structured metadata diff between two versions of a dataset.
+
+    Returns:
+        ``{"source_id", "from_version", "to_version", "diff": {...}}`` or ``{"error": ...}``.
+    """
+    from mdf.core.backend_client import _encode_source_id
+
+    _encode_source_id(source_id)
+    if not from_version or not str(from_version).strip() or not to_version or not str(to_version).strip():
+        return _error(
+            "validation",
+            "Both from_version and to_version are required",
+            "pass version strings such as '1.0' and '1.1' (discover them with get_versions)",
+        )
+
+    result = _get_client().version_diff(source_id, str(from_version).strip(), str(to_version).strip())
     if not _is_success(result):
         return _api_error(result)
     payload = dict(result)
@@ -571,12 +706,15 @@ def resolve_doi(
             doi=normalized,
         )
 
+    from mdf.core.backend_client import site_url_for
+
+    site = site_url_for(_SETTINGS["service"], _SETTINGS["api_url"]) or "https://materialsdatafacility.org"
     payload: Dict[str, Any] = {
         "doi": normalized,
         "source_id": source_id,
-        "landing_url": f"https://materialsdatafacility.org/detail/{source_id}",
+        "landing_url": f"{site}/detail/{source_id}",
     }
-    card = client.get_card(source_id)
+    card = _call_with_track_false(client.get_card, source_id)
     if _is_success(card):
         details = card.get("card") if isinstance(card.get("card"), dict) else card
         payload["title"] = details.get("title")
@@ -605,7 +743,7 @@ TOOL_SPECS = (
     ),
     (
         "get_citation",
-        "Get a formatted citation (APA, BibTeX or RIS) for an MDF dataset. Use this "
+        "Get a formatted citation (APA, BibTeX, RIS, or DataCite XML) for an MDF dataset. Use this "
         "whenever the user needs to cite data they found here.",
         get_citation,
     ),
@@ -625,6 +763,16 @@ TOOL_SPECS = (
         "get_versions",
         "Get an MDF dataset's version history, with each version's status, DOI and dates.",
         get_versions,
+    ),
+    (
+        "get_related",
+        "Find MDF datasets related to a given dataset by shared authors or embedding similarity.",
+        get_related,
+    ),
+    (
+        "diff_versions",
+        "Compare two versions of an MDF dataset and return a structured metadata diff.",
+        diff_versions,
     ),
     (
         "resolve_doi",

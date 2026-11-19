@@ -13,10 +13,11 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 from urllib.parse import urlparse, parse_qs, unquote
 
 from mdf.auth.globus import NCSA_MDF_COLLECTION_UUID
+from mdf.core.validation import validate_acl
 from mdf.models.config import DataSource, ManifestConfig
 from mdf.models.submission import Submission
 
@@ -29,26 +30,124 @@ SUPPORTED_DATA_SOURCE_SCHEMES = ("globus://", "https://", "stream://")
 #: Any ``scheme://`` prefix — tells a URL apart from a local path.
 REMOTE_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
 
+#: Control/metadata files skipped when enumerating local directories for upload.
+_UPLOAD_SKIP_FILENAMES = frozenset({"mdf.yaml", ".gitignore"})
+
+
+def _is_hidden_relative(path: Path, root: Path) -> bool:
+    """True if any path component relative to ``root`` starts with a dot."""
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return False
+    return any(part.startswith(".") for part in relative.parts)
+
+
+def _iter_uploadable_files(dir_path: Path) -> Iterator[Path]:
+    """Yield uploadable regular files under ``dir_path`` in deterministic order.
+
+    Single source of truth used by preflight, submission building, direct local
+    upload, and zip archiving. Consistently skips:
+
+    - dotfiles and anything inside hidden dot-directories (``.env``, ``.git/``,
+      ``.mdfsecrets``, ``.DS_Store``, etc.)
+    - ``mdf.yaml`` and ``.gitignore``
+    - symlinks (file or ancestor) resolving outside ``dir_path.resolve()`` or
+      pointing to a hidden/skipped file, checked with ``Path.is_relative_to()``
+      (never string prefix matching).
+    """
+    if not dir_path.exists() or not dir_path.is_dir():
+        return
+    base_resolved = dir_path.resolve()
+    for file_path in sorted(dir_path.rglob("*")):
+        if file_path.name in _UPLOAD_SKIP_FILENAMES or _is_hidden_relative(file_path, dir_path):
+            continue
+        try:
+            resolved = file_path.resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved.is_file():
+            continue
+        if not resolved.is_relative_to(base_resolved):
+            continue
+        if resolved.name in _UPLOAD_SKIP_FILENAMES or _is_hidden_relative(resolved, base_resolved):
+            continue
+        yield file_path
+
+
+def _match_data_source_files(base_path: Path, source: DataSource) -> List[Path]:
+    """Evaluate a ``DataSource``'s ``include``/``exclude`` globs against uploadable files."""
+    if not base_path.exists():
+        return []
+    if base_path.is_file():
+        return [base_path]
+
+    if source.include:
+        # Every candidate comes from the single upload filter applied at the
+        # data-source root, so hidden paths (relative to the ROOT, not to a
+        # matched sub-directory), mdf.yaml and escaping or directory symlinks
+        # are skipped exactly as for a plain directory source. The include
+        # globs only select among those files: a matched file selects itself,
+        # a matched real directory selects everything uploadable beneath it.
+        # (Globbing ``*``/``**`` also matches dot-names such as ``.git``, and
+        # walking a matched directory on its own judged hidden-ness relative
+        # to that directory — which uploaded ``.git/config``.)
+        uploadable = list(_iter_uploadable_files(base_path))
+        selected_files: set[Path] = set()
+        selected_dirs: List[Path] = []
+        for pattern in source.include:
+            for match in base_path.glob(pattern):
+                if match.is_dir() and not match.is_symlink():
+                    selected_dirs.append(match)
+                else:
+                    selected_files.add(match)
+        candidates = [
+            candidate
+            for candidate in uploadable
+            if candidate in selected_files
+            or any(candidate.is_relative_to(directory) for directory in selected_dirs)
+        ]
+    else:
+        candidates = list(_iter_uploadable_files(base_path))
+
+    if source.exclude:
+        excluded_files: set[Path] = set()
+        excluded_dirs: List[Path] = []
+        for pattern in source.exclude:
+            for match in base_path.glob(pattern):
+                try:
+                    resolved = match.resolve()
+                except OSError:
+                    continue
+                if match.is_dir():
+                    excluded_dirs.append(resolved)
+                else:
+                    excluded_files.add(resolved)
+        filtered: List[Path] = []
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved in excluded_files:
+                continue
+            if any(resolved.is_relative_to(ex_dir) for ex_dir in excluded_dirs):
+                continue
+            filtered.append(candidate)
+        candidates = filtered
+
+    return candidates
+
 
 def _expand_data_source(
     source: DataSource,
     root: Path,
 ) -> List[str]:
     base = (root / source.path).resolve()
-    if not source.include:
+    if not source.include and not source.exclude:
         return [str(base)]
 
-    matches: List[Path] = []
-    for pattern in source.include:
-        matches.extend(base.glob(pattern))
-
-    if source.exclude:
-        excluded: List[Path] = []
-        for pattern in source.exclude:
-            excluded.extend(base.glob(pattern))
-        matches = [match for match in matches if match not in excluded]
-
-    return [str(match.resolve()) for match in matches]
+    return [str(match.resolve()) for match in _match_data_source_files(base, source)]
 
 
 def normalize_data_source(url: str) -> str:
@@ -154,6 +253,10 @@ def build_submission(
     if not manifest.title or not manifest.authors:
         raise ValueError("Manifest requires 'title' and 'authors'")
 
+    acl_errors = validate_acl(manifest.acl, manifest.dataset_acl)
+    if acl_errors:
+        raise ValueError("; ".join(acl_errors))
+
     # Build the flat metadata payload from the manifest
     metadata = manifest.to_metadata_payload()
 
@@ -163,12 +266,7 @@ def build_submission(
     # update: there, no data sources means a metadata-only update and the
     # server keeps the previous version's files.
     if not data_sources and not update and root and root.is_dir():
-        scanned = [
-            str(f.resolve())
-            for f in sorted(root.rglob("*"))
-            if f.is_file() and f.name not in ("mdf.yaml", ".gitignore")
-            and not any(part.startswith(".") for part in f.relative_to(root).parts)
-        ]
+        scanned = [str(f.resolve()) for f in _iter_uploadable_files(root)]
         if scanned:
             data_sources = scanned
 

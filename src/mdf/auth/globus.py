@@ -270,8 +270,8 @@ def get_authorizer(
     else:
         resource_server = _scope_to_resource_server(scope)
 
-    # Ensure token directory exists
-    token_path.parent.mkdir(parents=True, exist_ok=True)
+    # Ensure token directory exists with owner-only permissions
+    core_config.ensure_config_dir(token_path.parent)
 
     # Set up token storage and app config
     storage = JSONTokenStorage(str(token_path))
@@ -321,7 +321,7 @@ def get_authorizer_for_scopes(
     """
     client_id = client_id or MDF_AGENT_CLIENT_ID
 
-    token_path.parent.mkdir(parents=True, exist_ok=True)
+    core_config.ensure_config_dir(token_path.parent)
     storage = JSONTokenStorage(str(token_path))
     config = GlobusAppConfig(
         token_storage=storage,
@@ -350,19 +350,42 @@ def get_authorizer_for_scopes(
     return result
 
 
-def logout(token_path: Path = DEFAULT_TOKEN_PATH) -> bool:
-    """Clear cached tokens and log out.
+def logout(
+    token_path: Path = DEFAULT_TOKEN_PATH,
+    client_id: Optional[str] = None,
+) -> bool:
+    """Revoke (best-effort) and clear cached tokens.
 
     Args:
         token_path: Path to token storage file.
+        client_id: Optional Globus client ID. Defaults to MDF_AGENT_CLIENT_ID.
 
     Returns:
         True if tokens were cleared, False if no tokens existed.
     """
-    if token_path.exists():
-        token_path.unlink()
-        return True
-    return False
+    if not token_path.exists() and not token_path.is_symlink():
+        return False
+
+    if not token_path.is_symlink():
+        try:
+            storage = JSONTokenStorage(str(token_path))
+            config = GlobusAppConfig(
+                token_storage=storage,
+                request_refresh_tokens=True,
+            )
+            app = UserApp(
+                APP_NAME,
+                client_id=client_id or MDF_AGENT_CLIENT_ID,
+                config=config,
+            )
+            app.logout()
+        except Exception:
+            # Best-effort revocation: always proceed to clear local tokens even
+            # if offline, corrupted, or the Globus Auth endpoint is unreachable.
+            pass
+
+    token_path.unlink(missing_ok=True)
+    return True
 
 
 def login_required_for(
