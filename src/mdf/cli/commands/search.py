@@ -9,12 +9,11 @@ from rich.markup import escape
 
 from mdf.cli import theme
 from mdf.cli.app import PANEL_EXPLORE, app
-from mdf.cli.commands._shared import (
-    _add_id_column,
-    _add_title_column,
-    _one_line,
-    _or_dash,
-)
+from rich.console import Group, RenderableType
+from rich.padding import Padding
+from rich.text import Text
+
+from mdf.cli.commands._shared import _or_dash
 from mdf.cli.formatting import (
     EXIT_AUTH,
     EXIT_NETWORK,
@@ -27,6 +26,7 @@ from mdf.cli.formatting import (
     is_success,
     json_fail,
     json_ok,
+    normalize_license,
     status_code_of,
 )
 from mdf.cli.options import (
@@ -98,6 +98,52 @@ def _render_search_facets(
         table.add_row(flag or display_name, "  ".join(rendered))
     console.print(table)
 
+
+
+def _files_label(count: int) -> str:
+    return f"{count:,} file{'' if count == 1 else 's'}"
+
+
+def _positive_count(value: Any, fmt) -> str:
+    """``fmt(value)`` for a positive number; "" when missing, zero or not numeric."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    return fmt(number) if number > 0 else ""
+
+
+def _search_hit(item: Dict[str, Any]) -> RenderableType:
+    """Render one search result as an ID line, a wrapped title, and the authors.
+
+    ``<source_id>  ·  v<version>  ·  <year>  ·  <doi>  ·  <size>  ·  <N files>  ·  <license>``
+    ``   <title, wrapped, never cut>``
+    ``   <first four authors; +N more>``
+    """
+    head = Text(no_wrap=False, overflow="fold")
+    head.append(str(item.get("source_id") or ""), style="id")
+    for value, style in (
+        (f"v{item['version']}" if item.get("version") else "", "secondary"),
+        (item.get("publication_year") or "", "secondary"),
+        (item.get("doi") or "", "secondary"),
+        (_positive_count(item.get("size_bytes"), theme.human_size), "secondary"),
+        (_positive_count(item.get("file_count"), _files_label), "secondary"),
+        (normalize_license(item.get("license")) or "", "secondary"),
+    ):
+        if value:
+            head.append("  ·  ", style="secondary")
+            head.append(str(value), style=style)
+
+    title = " ".join(str(item.get("title") or "").split()) or "Untitled"
+    body = Text(title, style="bold")
+    authors = [a for a in (item.get("authors") or []) if a]
+    if authors:
+        shown = "; ".join(str(a) for a in authors[:4])
+        if len(authors) > 4:
+            shown += f"; +{len(authors) - 4} more"
+        body.append("\n")
+        body.append(shown, style="secondary")
+    return Group(head, Padding(body, (0, 0, 0, 3)))
 
 
 @app.command("search", rich_help_panel=PANEL_EXPLORE)
@@ -301,29 +347,14 @@ def search(
         )
         console.print(f"\n{theme.SEARCH} [bold]Found[/bold] {theme.number(total)} {subject}\n")
 
-        table = theme.table()
-        # The ID comes first and is never truncated: it is what the next
-        # command (`mdf show <id>`) needs, copied verbatim (CLI-U5).
-        _add_id_column(
-            table,
-            "ID",
-            [item.get("source_id") or item.get("stream_id") for item in result["results"]],
-        )
-        # No Type/Status columns: public search only returns published
-        # datasets, and a full-width ID leaves no room for constant columns.
-        table.add_column("Version", style="secondary", no_wrap=True)
-        table.add_column("DOI", style="secondary", no_wrap=True)
-        _add_title_column(table)
-
+        # One block per hit instead of a table: a table has to choose between
+        # cutting the ID (what `mdf show` needs) and cutting the title (what the
+        # reader needs), and at 80 columns it cut both. Here the ID leads its
+        # own line, whole (CLI-U5), and the title wraps underneath, whole.
         for item in result["results"]:
-            table.add_row(
-                escape(str(item.get("source_id") or "")),
-                escape(_or_dash(item.get("version"))),
-                escape(_or_dash(item.get("doi"))),
-                _one_line(item.get("title")),
-            )
+            console.print(_search_hit(item))
+            console.print()
 
-        console.print(table)
         _render_search_facets(result.get("facets"), active_filters)
 
         next_steps = []

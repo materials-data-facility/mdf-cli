@@ -13,7 +13,7 @@ from rich.console import Console
 from typer.testing import CliRunner
 
 from mdf.cli import theme
-from mdf.cli.formatting import EXIT_NETWORK, classify_api_error, handle_api_result
+from mdf.cli.formatting import EXIT_NETWORK, classify_api_error, handle_api_result, normalize_license
 from mdf.cli.main import app
 from mdf.core.backend_client import ApiResult
 
@@ -30,8 +30,12 @@ def render(renderable, width: int = 90) -> str:
 
 class TestStatusBadges:
     def test_badge_keeps_status_word(self):
-        for status in ("published", "pending_curation", "rejected", "withdrawn"):
+        for status in ("published", "pending_curation", "withdrawn"):
             assert status in render(theme.state_badge(status))
+
+    def test_rejected_reads_changes_requested_like_the_web(self):
+        out = render(theme.state_badge("rejected"))
+        assert out.strip() == f"{theme.FAIL} changes requested"
 
     def test_badge_glyph_matches_state_class(self):
         assert theme.OK in render(theme.state_badge("published"))
@@ -49,6 +53,22 @@ class TestStatusBadges:
 
     def test_badge_escapes_markup_in_server_text(self):
         assert "[red]evil[/red]" in render(theme.state_badge("[red]evil[/red]"))
+
+
+class TestLicenseLabels:
+    def test_old_spellings_read_canonical(self):
+        for raw in ("Creative Commons Attribution 4.0", "CC-BY 4.0", "CC BY 4.0", "CC-BY-4.0",
+                    "https://creativecommons.org/licenses/by/4.0/"):
+            assert normalize_license(raw) == "CC-BY-4.0"
+        assert normalize_license("cc by-nc-sa 3.0 united states") == "CC-BY-NC-SA-3.0-US"
+        assert normalize_license("CC0 1.0 Universal") == "CC0-1.0"
+        assert normalize_license("Apache License, Version 2.0") == "Apache-2.0"
+
+    def test_unknown_passes_through_and_blank_is_none(self):
+        assert normalize_license(" Custom  license ") == "Custom license"
+        assert normalize_license("CC BY-NC 4.0 (custom)") == "CC BY-NC 4.0 (custom)"
+        assert normalize_license("") is None
+        assert normalize_license(None) is None
 
 
 class TestPanels:

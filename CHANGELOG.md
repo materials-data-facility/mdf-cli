@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `mdf search` prints one block per hit (ID line, then the full title and the first authors)
+  instead of a table, so neither the ID nor the title is ever cut at 80 columns.
+- `mdf versions` shows the bare DOI on one line and the date without the time of day; the
+  title column wraps instead of being squeezed.
+
+### Fixed
+- `mdf mcp serve` and `mdf mcp install` printed `pip install "mdf-cli"` when the MCP extra was
+  missing: Rich markup swallowed the `[mcp]`. The hint now reads `pip install "mdf-cli[mcp]"`.
+
 ## 0.3.0 — 2026-09-25
 
 ### Breaking

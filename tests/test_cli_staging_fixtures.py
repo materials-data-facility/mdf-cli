@@ -85,6 +85,30 @@ def test_show_renders_object_authors(source_id):
     assert not BOX_CHARS & set(result.stdout)
 
 
+def test_show_normalises_license_and_links_the_web_page(monkeypatch):
+    monkeypatch.setenv("MDF_SERVICE", "staging")
+    monkeypatch.delenv("MDF_API_URL", raising=False)
+    source_id = IDS[1]  # recorded license: "Creative Commons Attribution 4.0"
+    result = runner.invoke(app, ["show", source_id])
+    assert result.exit_code == 0, result.output
+    assert "CC-BY-4.0" in result.stdout
+    assert result.stdout.rstrip().splitlines()[-1] == (
+        f"Web  https://staging.materialsdatafacility.org/detail/{source_id}"
+    )
+    custom = runner.invoke(app, ["show", source_id, "--api-url", "https://example.org/api"])
+    assert "Web  " not in custom.stdout
+
+
+def test_show_skips_unknown_file_types(recorded_staging, monkeypatch):
+    card = fixture(f"card_{IDS[0]}")
+    card["card"]["stats"].update(file_types=[], size_human=None, total_bytes=0)
+    monkeypatch.setattr(recorded_staging, "get_card", lambda *a, **k: ApiResult(card, status_code=200))
+    result = runner.invoke(app, ["show", IDS[0]])
+    assert result.exit_code == 0, result.output
+    assert "Files: 1 sources" in result.stdout
+    assert "Types:" not in result.stdout
+
+
 @pytest.mark.parametrize("source_id", IDS)
 def test_show_json_is_the_flat_card(source_id):
     result = runner.invoke(app, ["show", source_id, "--json", "--cite"])
@@ -158,3 +182,21 @@ def test_search_shows_full_ids_first():
         assert any(row.startswith(hit["source_id"] + " ") for row in rows), hit["source_id"]
     payload = json.loads(runner.invoke(app, ["search", "perovskite", "--json"]).stdout)
     assert [r["source_id"] for r in payload["results"]] == [r["source_id"] for r in recorded["results"]]
+
+
+def test_search_head_line_carries_size_files_and_license(recorded_staging, monkeypatch):
+    recorded = fixture("search_perovskite")
+    hit = dict(recorded["results"][0], size_bytes=1288490188, file_count=42)  # license "CC-BY 4.0"
+    bare = dict(recorded["results"][1], size_bytes=0, file_count=None, license=None)
+    reply = dict(recorded, results=[hit, bare], facets={})
+    monkeypatch.setattr(recorded_staging, "search", lambda *a, **k: ApiResult(reply, status_code=200))
+    result = runner.invoke(app, ["search", "perovskite"], env={"COLUMNS": "120"})
+    assert result.exit_code == 0, result.output
+    rows = result.stdout.splitlines()
+    head = next(row for row in rows if row.startswith(hit["source_id"] + " "))
+    assert head.endswith("  ·  1.2 GB  ·  42 files  ·  CC-BY-4.0")
+    bare_head = next(row for row in rows if row.startswith(bare["source_id"] + " "))
+    assert "file" not in bare_head and " B" not in bare_head
+    # --json is the server payload, untouched.
+    payload = json.loads(runner.invoke(app, ["search", "perovskite", "--json"]).stdout)
+    assert payload["results"][0]["license"] == "CC-BY 4.0"

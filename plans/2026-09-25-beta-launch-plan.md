@@ -320,6 +320,12 @@ Lane D contract:
   `SQSSendMessagePolicy` on `AsyncJobsQueue` (the worker only has `SQSPollerPolicy`). This also makes the
   post-publish embedding (`v2/async_jobs.py:1073`) its own job. Then re-run both jobs. Until then, the nightly
   link-health schedule is expected to time out and add a DLQ message each night.
+  **Status 2026-09-25: fixed in code on `connect_server` `release-burndown-wave1`, not committed or deployed.**
+  The worker now dispatches through SQS with its own `sqs:SendMessage` grant. Because queued embedding jobs
+  run out of order, the rebuild's snapshot job now waits: it re-queues itself every 60 s until no rebuild
+  embeddings are pending, the pending count stops falling for 3 checks, or 30 checks pass. Prove it on
+  staging before the prod load: DLQ 0, link health 951/951, embeddings 969/969, and a snapshot that
+  includes them.
 - **Security fast-follows:**
   - SEC-M2 (WAF or shared rate limiter)
   - SEC-M5 remainder (invalidation on delete/ACL change)

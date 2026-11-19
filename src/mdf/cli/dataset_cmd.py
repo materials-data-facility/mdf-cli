@@ -323,21 +323,23 @@ def versions(
 
     table = theme.table()
     table.add_column("Version", no_wrap=True, justify="right", style="id")
-    table.add_column("Title", max_width=40)
+    # The title takes whatever width the fixed columns leave and wraps.
+    table.add_column("Title", ratio=1, min_width=16)
     table.add_column("Status", no_wrap=True)
-    table.add_column("DOI", style="secondary")
+    # Bare DOI (the resolver URL is printed once below as "Dataset DOI"), kept
+    # on one line: a cut or folded DOI is useless to copy.
+    table.add_column("DOI", style="secondary", no_wrap=True)
     table.add_column("Updated", style="secondary", no_wrap=True)
 
     for v in version_list:
         doi = v.get("doi") or ""
-        if doi:
-            doi = f"https://doi.org/{doi}"
         table.add_row(
             escape(str(v.get("version", ""))),
             escape(str(v.get("title", ""))),
             format_status_badge(v.get("status", "")),
             escape(str(doi)),
-            escape(str(v.get("updated_at") or v.get("created_at") or "")[:19]),
+            # Date only: the time of day is noise in a version history.
+            escape(str(v.get("updated_at") or v.get("created_at") or "")[:10]),
         )
     console.print(table)
 

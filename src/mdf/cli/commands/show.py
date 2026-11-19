@@ -25,6 +25,7 @@ from mdf.cli.formatting import (
     format_status_badge,
     is_success,
     json_fail,
+    normalize_license,
     require_success,
 )
 from mdf.cli.options import (
@@ -35,6 +36,7 @@ from mdf.cli.options import (
     TokenOpt,
     open_client,
 )
+from mdf.core.backend_client import site_url_for
 from mdf.core.config import resolve_service
 
 
@@ -250,8 +252,9 @@ def show(
         table.add_row("Keywords", escape(", ".join(c["keywords"])))
     if c.get("doi"):
         table.add_row("DOI", f"https://doi.org/{escape(str(c['doi']))}")
-    if c.get("license"):
-        table.add_row("License", escape(str(c["license"])))
+    license_label = normalize_license(c.get("license"))
+    if license_label:
+        table.add_row("License", escape(license_label))
     table.add_row("Status", format_status_badge(c.get("status", "unknown")))
 
     ml = c.get("ml") or {}
@@ -265,11 +268,13 @@ def show(
 
     stats = c.get("stats", {})
     if stats:
-        console.print(
-            f"[label]Files:[/label] {theme.number(stats.get('data_sources_count', 0))} sources "
-            f"[secondary]|[/secondary] [label]Types:[/label] "
-            f"{escape(', '.join(stats.get('file_types', [])))}"
-        )
+        # The back end sends `file_types: []` when it does not know them: no
+        # empty "Types:" label.
+        parts = [f"[label]Files:[/label] {theme.number(stats.get('data_sources_count', 0))} sources"]
+        file_types = [str(t) for t in stats.get("file_types") or [] if t]
+        if file_types:
+            parts.append(f"[label]Types:[/label] {escape(', '.join(file_types))}")
+        console.print(" [secondary]|[/secondary] ".join(parts))
 
     if citation_result and is_success(citation_result):
         apa = citation_result.get("apa", "")
@@ -284,4 +289,10 @@ def show(
     if not files:
         next_steps.insert(0, f"mdf show {source_id} --files")
     console.print(f"\n[hint]Next: {'  ·  '.join(next_steps)}[/hint]", soft_wrap=True)
+    site = site_url_for(resolved, api_url)
+    if site:
+        console.print(
+            f"[secondary]Web  {escape(site)}/detail/{escape(str(c.get('source_id') or source_id))}[/secondary]",
+            soft_wrap=True,
+        )
     console.print()

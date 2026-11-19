@@ -140,7 +140,8 @@ def serve(
             theme.error_panel(
                 escape(str(exc)),
                 title="Missing dependency",
-                hint='install the extra: pip install "mdf-cli[mcp]"',
+                # escape(): Rich markup would otherwise read "[mcp]" as a style tag.
+                hint=escape('install the extra: pip install "mdf-cli[mcp]"'),
             )
         )
         raise typer.Exit(code=EXIT_ERROR)
@@ -196,5 +197,7 @@ def install(
         import mcp  # noqa: F401
     except ImportError:
         err_console.print(
-            '[hint]the server needs the MCP extra: pip install "mdf-cli[mcp]"[/hint]'
+            "[hint]the server needs the MCP extra: "
+            + escape('pip install "mdf-cli[mcp]"')
+            + "[/hint]"
         )

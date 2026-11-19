@@ -37,6 +37,13 @@ _V2_API_URLS = {
     "local": "http://127.0.0.1:8080",
 }
 
+#: The web site that serves each service's datasets (``<site>/detail/<id>``).
+#: dev and local have no public site.
+_SITE_URLS = {
+    "prod": "https://materialsdatafacility.org",
+    "staging": "https://staging.materialsdatafacility.org",
+}
+
 
 class ApiResult(dict):
     """A response body that also remembers the HTTP status it arrived with.
@@ -76,6 +83,24 @@ def _api_url_for_service(service_instance: Optional[str] = None) -> str:
             f"Use --api-url or set MDF_API_URL environment variable."
         )
     return url
+
+
+def site_url_for(service_instance: Optional[str] = None, api_url: Optional[str] = None) -> Optional[str]:
+    """The web site for the API a command talks to, or None when there is none.
+
+    The effective API URL (``api_url`` > ``MDF_API_URL`` > the service's URL)
+    is matched back to a known service, so a custom ``--api-url`` gets no site
+    while an explicit URL equal to a known service's still does.
+    """
+    try:
+        effective = api_url or _api_url_for_service(service_instance)
+    except ValueError:
+        return None
+    effective = effective.strip().rstrip("/")
+    for name, known in _V2_API_URLS.items():
+        if known == effective:
+            return _SITE_URLS.get(name)
+    return None
 
 
 #: Hosts that are always loopback: a local dev backend may receive a cached login.

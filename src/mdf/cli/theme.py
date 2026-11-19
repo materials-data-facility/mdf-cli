@@ -132,6 +132,13 @@ STATE_KINDS: Dict[str, str] = {
     "skipped": "idle",
 }
 
+#: Status words whose human label differs from the API word, matching the web
+#: badge. Only the displayed word changes: the glyph class and ``--json`` keep
+#: the API word.
+STATE_LABELS: Dict[str, str] = {
+    "rejected": "changes requested",
+}
+
 
 # ---------------------------------------------------------------------------
 # Consoles
@@ -177,17 +184,20 @@ def state_of(status: str) -> str:
 
 
 def state_badge(status: str) -> str:
-    """``● submitted`` / ``✓ approved`` / ``✗ rejected`` style badge.
+    """``● submitted`` / ``✓ approved`` / ``✗ changes requested`` style badge.
 
-    An unrecognized status keeps its word, rendered dim, with no glyph — the CLI
-    should never invent a meaning for a state it does not know.
+    The word is the API status word, except where :data:`STATE_LABELS` gives
+    the web's label (``rejected`` reads "changes requested"). An unrecognized
+    status keeps its word, rendered dim, with no glyph — the CLI should never
+    invent a meaning for a state it does not know.
     """
     word = str(status or "")
     kind = state_of(word)
     if kind == "unknown":
         return f"[secondary]{escape(word)}[/secondary]"
     glyph, glyph_style = _STATE_GLYPH[kind]
-    return f"[{glyph_style}]{glyph} {escape(word)}[/{glyph_style}]"
+    label = STATE_LABELS.get(word.strip().lower(), word)
+    return f"[{glyph_style}]{glyph} {escape(label)}[/{glyph_style}]"
 
 
 def ident(value: Any) -> str:
