@@ -114,8 +114,9 @@ def serve(
 ):
     """Run the MDF MCP server on stdio.
 
-    Exposes read-only tools — search_datasets, get_dataset_card, get_citation,
-    list_files, get_sample, get_versions, resolve_doi — over the public MDF API.
+    Exposes 9 read-only tools — search_datasets, get_dataset_card, get_citation,
+    list_files, get_sample, get_versions, get_related, diff_versions,
+    resolve_doi — over the public MDF API.
     The server is anonymous: it never logs in and cannot publish, edit or
     curate anything.
 

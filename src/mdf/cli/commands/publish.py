@@ -74,7 +74,10 @@ def publish(
     acl: Optional[List[str]] = typer.Option(
         None,
         "--acl",
-        help="Access control: 'public' or Globus group UUID (repeatable)",
+        help=(
+            "Access control: 'public', 'urn:globus:groups:id:<uuid>' (Globus Group), "
+            "or 'urn:globus:auth:identity:<uuid>' / bare UUID (user identity) (repeatable)"
+        ),
     ),
     dry_run: bool = typer.Option(True, "--dry-run/--submit", help="Preview without submitting"),
     test: bool = typer.Option(False, "--test", help="Submit to test environment"),
@@ -158,7 +161,10 @@ def check(
     acl: Optional[List[str]] = typer.Option(
         None,
         "--acl",
-        help="Access control: 'public' or Globus group UUID (repeatable)",
+        help=(
+            "Access control: 'public', 'urn:globus:groups:id:<uuid>' (Globus Group), "
+            "or 'urn:globus:auth:identity:<uuid>' / bare UUID (user identity) (repeatable)"
+        ),
     ),
     update: bool = typer.Option(False, "--update", "-u", help="Check an update: --update [ID]"),
     json_output: JsonOpt = False,

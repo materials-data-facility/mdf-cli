@@ -147,11 +147,13 @@ STATE_LABELS: Dict[str, str] = {
 _NO_COLOR = bool(os.environ.get("NO_COLOR"))
 
 #: Data channel. Command results render here.
-console = Console(theme=MDF_THEME, no_color=_NO_COLOR)
+#: emoji=False prevents Rich from turning URN segments like `:id:` (in
+#: `urn:globus:groups:id:<uuid>`) into emoji glyphs.
+console = Console(theme=MDF_THEME, no_color=_NO_COLOR, emoji=False)
 
 #: Chrome channel. Spinners, progress and live transfer UI render here so a
 #: piped stdout stays a clean data stream.
-err_console = Console(theme=MDF_THEME, no_color=_NO_COLOR, stderr=True)
+err_console = Console(theme=MDF_THEME, no_color=_NO_COLOR, stderr=True, emoji=False)
 
 
 def interactive() -> bool:
@@ -742,6 +744,27 @@ def style_typer_help() -> None:
     rich_utils.STYLE_ERRORS_PANEL_BORDER = "red"
     rich_utils.STYLE_COMMANDS_TABLE_FIRST_COLUMN = f"bold {ACCENT}"
     rich_utils.STYLE_ERRORS_SUGGESTION = "dim"
+
+    # Prevent Rich emoji substitution (e.g. `:id:` in `urn:globus:groups:id:<uuid>`)
+    # inside Typer help text while keeping Unicode glyphs untouched.
+    if not getattr(rich_utils._make_rich_text, "_mdf_no_emoji", False):
+        orig_make_rich_text = rich_utils._make_rich_text
+
+        def _make_rich_text_no_emoji(*, text: str, style: str = "", markup_mode):
+            if markup_mode == rich_utils.MARKUP_MODE_RICH:
+                import inspect as _inspect
+                from rich.text import Text as _RichText
+
+                cleaned = _inspect.cleandoc(text)
+                if rich_utils._has_ansi_character(cleaned):
+                    return rich_utils.highlighter(_RichText.from_ansi(cleaned, style=style))
+                return rich_utils.highlighter(
+                    _RichText.from_markup(cleaned, style=style, emoji=False)
+                )
+            return orig_make_rich_text(text=text, style=style, markup_mode=markup_mode)
+
+        _make_rich_text_no_emoji._mdf_no_emoji = True  # type: ignore[attr-defined]
+        rich_utils._make_rich_text = _make_rich_text_no_emoji
 
 
 __all__ = [

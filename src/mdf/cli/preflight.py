@@ -7,13 +7,19 @@ from typing import Any, Dict, Iterable, List, Optional
 from mdf.core.agent import _extract_doi, _resolve_doi
 from mdf.core.backend_client import BackendClient, _api_url_for_service, credential_source
 from mdf.core.config import resolve_service
+from mdf.core.exceptions import DatasetNotFoundError
 from mdf.core.submission import (
     _UPLOAD_SKIP_FILENAMES,
     _is_hidden_relative,
     _iter_uploadable_files,
     _match_data_source_files,
 )
-from mdf.core.validation import validate_acl, validate_manifest
+from mdf.core.validation import (
+    RESTRICTED_LOCAL_UPLOAD_ERROR,
+    find_bare_uuid_acl_entries,
+    validate_acl,
+    validate_manifest,
+)
 from mdf.models.config import DataSource, ManifestConfig
 
 
@@ -111,7 +117,13 @@ def resolve_dataset_identifier(raw_id: str, client: Any) -> str:
     if not doi:
         return raw_id
     resolved = _resolve_doi(client, doi)
-    return resolved or raw_id
+    if not resolved:
+        raise DatasetNotFoundError(
+            f"No MDF dataset found for DOI {doi}",
+            identifier=doi,
+            hint="confirm the DOI, or search with `mdf search <query>`",
+        )
+    return resolved
 
 
 def _add_issue(issues: List[Dict[str, str]], severity: str, message: str, hint: Optional[str] = None) -> None:
@@ -191,6 +203,7 @@ def run_preflight(
 
     total_files = 0
     total_bytes = 0
+    has_local_source = False
 
     if manifest.data_sources:
         for source in manifest.data_sources:
@@ -212,6 +225,7 @@ def run_preflight(
                     continue
                 base_path = (root / source_label).resolve()
 
+            has_local_source = True
             if not base_path.exists():
                 _add_issue(
                     issues,
@@ -282,6 +296,7 @@ def run_preflight(
             "No data sources: metadata-only update; the new version keeps the previous version's files.",
         )
     elif has_visible_root_files:
+        has_local_source = True
         auto_files = list(_iter_visible_files(root))
         total_files = len(auto_files)
         total_bytes = sum(path.stat().st_size for path in auto_files)
@@ -338,6 +353,22 @@ def run_preflight(
                 )
 
     visibility = effective_visibility(manifest)
+    if visibility["mode"] == "restricted":
+        for bare_uuid in find_bare_uuid_acl_entries(manifest.acl):
+            _add_issue(
+                issues,
+                "warning",
+                f"ACL entry '{bare_uuid}' is a bare UUID, which matches a single Globus user identity (not a Globus Group).",
+                f"Use 'urn:globus:groups:id:{bare_uuid}' for a Globus Group, or 'urn:globus:auth:identity:{bare_uuid}' for an individual user.",
+            )
+        if has_local_source:
+            _add_issue(
+                issues,
+                "blocking",
+                RESTRICTED_LOCAL_UPLOAD_ERROR,
+                "Host restricted data at an external https:// URL and pass that URL as your data source, or set --acl public.",
+            )
+
     blocking = [issue for issue in issues if issue["severity"] == "blocking"]
     return {
         "success": not blocking,

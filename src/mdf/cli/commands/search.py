@@ -19,6 +19,7 @@ from mdf.cli.formatting import (
     EXIT_NETWORK,
     EXIT_USAGE,
     api_spinner,
+    author_name,
     chrome,
     classify_api_error,
     console,
@@ -136,9 +137,13 @@ def _search_hit(item: Dict[str, Any]) -> RenderableType:
 
     title = " ".join(str(item.get("title") or "").split()) or "Untitled"
     body = Text(title, style="bold")
-    authors = [a for a in (item.get("authors") or []) if a]
+    authors = [
+        name
+        for name in (author_name(a) for a in (item.get("authors") or []))
+        if name
+    ]
     if authors:
-        shown = "; ".join(str(a) for a in authors[:4])
+        shown = "; ".join(authors[:4])
         if len(authors) > 4:
             shown += f"; +{len(authors) - 4} more"
         body.append("\n")

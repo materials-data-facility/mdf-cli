@@ -40,12 +40,12 @@ class GlobalConfig:
         self._load()
 
     def _load(self) -> None:
-        if self._path.exists():
-            try:
+        try:
+            if self._path.exists():
                 self._data = json.loads(self._path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+            else:
                 self._data = {}
-        else:
+        except (json.JSONDecodeError, OSError):
             self._data = {}
 
     def _save(self) -> None:
@@ -193,9 +193,9 @@ def _token_key(base_url: str) -> str:
 def _read_saved_tokens() -> dict:
     """The saved tokens, or {} — never read through a symlink (writes refuse one too)."""
     path = saved_token_path()
-    if path.is_symlink():
-        return {}
     try:
+        if path.is_symlink():
+            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}

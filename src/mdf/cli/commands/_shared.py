@@ -17,12 +17,16 @@ from mdf.cli.formatting import (
     EXIT_CODE_BY_KIND,
     EXIT_ERROR,
     EXIT_USAGE,
+    classify_api_error,
     console,
     error_envelope,
+    exit_code_for,
     fail_auth_required,
     format_status_badge,
+    is_success,
     json_fail,
     resolve_identifier_with_notice,
+    status_code_of,
 )
 from mdf.cli.options import open_client
 from mdf.core.backend_client import BackendClient
@@ -334,7 +338,7 @@ def _watch_submission(
 
             try:
                 result = _call_status(client, lookup_id, version)
-            except AuthRequired:
+            except (AuthRequired, ValueError):
                 raise
             except Exception as exc:
                 if json_output:
@@ -358,6 +362,66 @@ def _watch_submission(
                     )
                 time.sleep(interval)
                 continue
+
+            if not is_success(result):
+                status_code = status_code_of(result)
+                classified = classify_api_error(result)
+                kind = classified["kind"]
+                # Only transient rate limits or transport failures should retry.
+                # Auth/forbidden/not_found/4xx/5xx errors terminate immediately.
+                is_transient = (
+                    status_code == 429
+                    or (status_code is None and kind in ("network", "rate_limit"))
+                )
+                if is_transient:
+                    msg = classified["detail"] or classified["message"] or "Transient error"
+                    if json_output:
+                        print(
+                            json.dumps(
+                                error_envelope(
+                                    result,
+                                    hint=f"retrying in {interval}s",
+                                    extra={
+                                        "source_id": lookup_id,
+                                        "elapsed": round(elapsed),
+                                    },
+                                )
+                            )
+                        )
+                    else:
+                        console.print(
+                            f"  {theme.mark('active', 'Error:', style='warn')} {escape(str(msg))} "
+                            f"[hint](retrying in {interval}s)[/hint]"
+                        )
+                    time.sleep(interval)
+                    continue
+
+                if json_output:
+                    print(
+                        json.dumps(
+                            error_envelope(
+                                result,
+                                extra={
+                                    "source_id": lookup_id,
+                                    "elapsed": round(elapsed),
+                                },
+                            )
+                        )
+                    )
+                else:
+                    detail = classified["detail"]
+                    message = classified["message"] or detail or "Status check failed"
+                    console.print()
+                    console.print(
+                        theme.error_panel(
+                            escape(str(message)),
+                            title="Watch stopped",
+                            border=classified["border"] or "red",
+                            detail=escape(str(detail)) if detail and detail != message else None,
+                            hint=classified["hint"],
+                        )
+                    )
+                return exit_code_for(result)
 
             sub = result.get("submission") or result
             st = sub.get("status", "unknown")

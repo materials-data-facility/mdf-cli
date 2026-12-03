@@ -30,12 +30,17 @@ import zipfile
 from pathlib import Path, PurePosixPath
 import re
 import threading
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 from mdf.core.manifest import load_manifest, save_manifest, init_manifest
 from mdf.core.submission import _iter_uploadable_files, build_submission
-from mdf.core.validation import validate_manifest
+from mdf.core.validation import (
+    RESTRICTED_LOCAL_UPLOAD_ERROR,
+    is_restricted_acl,
+    validate_manifest,
+)
 from mdf.core.backend_client import BackendClient, _api_url_for_service
 from mdf.extractors.registry import discover_metadata
 from mdf.core.exceptions import AuthRequired, MDFError
@@ -424,7 +429,7 @@ def _upload_local_files(
     if source_id:
         upload_prefix = f"/mdf_open/{source_id}"
     else:
-        upload_id = uuid.uuid4().hex[:8]
+        upload_id = uuid.uuid4().hex
         upload_prefix = f"/tmp/_uploads/{upload_id}"
 
     # Count directories to determine prefix logic
@@ -452,11 +457,16 @@ def _upload_local_files(
             continue
 
         if local_path.is_dir():
-            prefix = local_path.name if dir_count > 1 else ""
+            prefix = local_path.resolve().name if dir_count > 1 else ""
             local_dirs.append((local_path.resolve(), prefix))
             for file_path in _iter_uploadable_files(local_path):
                 relative = file_path.relative_to(local_path)
-                dest_path = f"{upload_prefix}/{PurePosixPath(*relative.parts)}"
+                rel_posix = (
+                    PurePosixPath(prefix, *relative.parts)
+                    if prefix
+                    else PurePosixPath(*relative.parts)
+                )
+                dest_path = f"{upload_prefix}/{rel_posix}"
                 upload_plan.append((file_path, dest_path))
                 _add_needed_dirs(dest_path)
         else:
@@ -859,6 +869,104 @@ def _ls_recursive(
                 on_progress(len(results))
 
 
+_MAX_HTTPS_REDIRECTS = 5
+_HTTPS_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _parse_content_length(headers: Any, default: int = 0) -> int:
+    """Safely parse a Content-Length header; returns ``default`` if absent or non-integer."""
+    try:
+        fallback = int(default) if default is not None else 0
+    except (TypeError, ValueError):
+        fallback = 0
+    raw = headers.get("content-length") if headers else None
+    if raw is None:
+        return fallback
+    try:
+        parsed = int(str(raw).strip())
+        return parsed if parsed >= 0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _require_https_url(
+    url: Any,
+    *,
+    error_cls: type[Exception] = ValueError,
+    action: str = "download",
+) -> str:
+    """Validate that ``url`` is a non-empty ``https://`` URL with a host."""
+    if not isinstance(url, str) or not url.strip():
+        raise error_cls(
+            f"Refusing to {action} empty URL: only https:// URLs are supported"
+        )
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise error_cls(
+            f"Refusing to {action} non-HTTPS URL '{url}': only https:// URLs are supported"
+        )
+    return cleaned
+
+
+@contextmanager
+def _stream_https_get(
+    client: Any,
+    url: str,
+    *,
+    token: Optional[str] = None,
+    max_redirects: int = _MAX_HTTPS_REDIRECTS,
+    error_cls: type[Exception] = ValueError,
+):
+    """Stream an HTTPS GET while manually following up to ``max_redirects`` HTTPS-only hops.
+
+    Every ``Location`` hop is resolved and validated to be ``https://`` *before*
+    the next request is issued, blocking ``https://`` -> ``http://``, ``file://``,
+    or ``ftp://`` downgrades. ``Authorization`` is attached ONLY on hops where
+    ``_is_mdf_https_url(current_url)`` is True.
+    """
+    current_url = _require_https_url(url, error_cls=error_cls)
+    hops = 0
+    while True:
+        headers = (
+            {"Authorization": f"Bearer {token}"}
+            if token and _is_mdf_https_url(current_url)
+            else {}
+        )
+        stream_kwargs: Dict[str, Any] = {"headers": headers} if headers else {}
+        with client.stream("GET", current_url, **stream_kwargs) as resp:
+            status = getattr(resp, "status_code", None)
+            if status in _HTTPS_REDIRECT_STATUSES:
+                resp_headers = getattr(resp, "headers", None) or {}
+                location = resp_headers.get("location") or resp_headers.get("Location")
+                if not location or not str(location).strip():
+                    raise error_cls(
+                        f"Redirect ({status}) from '{current_url}' is missing a Location header"
+                    )
+                if hops >= max_redirects:
+                    raise error_cls(
+                        f"Too many redirects (more than {max_redirects}) while downloading '{url}'"
+                    )
+                next_url = urljoin(current_url, str(location).strip())
+                parsed_next = urlparse(next_url)
+                if parsed_next.scheme.lower() != "https" or not parsed_next.netloc:
+                    raise error_cls(
+                        f"Refusing non-HTTPS redirect to '{next_url}': only https:// URLs are supported"
+                    )
+                current_url = next_url
+                hops += 1
+                continue
+            resp_url = getattr(resp, "url", None)
+            if resp_url is not None and str(resp_url).strip():
+                parsed_resp = urlparse(str(resp_url).strip())
+                if parsed_resp.scheme.lower() != "https" or not parsed_resp.netloc:
+                    raise error_cls(
+                        f"Refusing non-HTTPS redirect to '{resp_url}': only https:// URLs are supported"
+                    )
+            yield resp
+            return
+
+
 def _download_https_file(
     url: str,
     dest_path: Path,
@@ -867,46 +975,42 @@ def _download_https_file(
 ) -> Path:
     """Download a file via streaming HTTPS GET.
 
-    Creates parent directories as needed. Retries on 502/503/504. Follows
-    redirects (Zenodo & friends answer 302 with an S3 URL).
+    Creates parent directories as needed. Retries on 502/503/504. Manually
+    follows up to ``_MAX_HTTPS_REDIRECTS`` HTTPS-only redirects (Zenodo &
+    friends answer 302 with an S3 URL), validating ``https://`` on every hop
+    before issuing the next request.
 
-    The bearer ``token`` is attached ONLY when ``url`` is under the MDF HTTPS
-    base — dataset ``data_sources`` are publisher-controlled, so sending the
-    caller's Globus data token to an arbitrary host would hand it to the
-    publisher. httpx also strips ``Authorization`` when a redirect crosses to a
-    different host, so a 302 off the MDF base cannot leak it either.
+    The bearer ``token`` is attached ONLY on hops where ``_is_mdf_https_url``
+    is True — dataset ``data_sources`` are publisher-controlled, so sending
+    the caller's Globus data token to an arbitrary host or cross-origin
+    redirect target would hand it to the publisher.
     """
     import time
     import httpx
+
+    validated_url = _require_https_url(url, error_cls=RuntimeError)
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     ssl_verify = _resolve_upload_tls_verify()
     timeout = httpx.Timeout(connect=30, read=300, write=300, pool=30)
 
-    if url and not url.lower().startswith("https://"):
-        raise RuntimeError(
-            f"Refusing to download {url}: only https:// URLs are supported"
-        )
-
-    headers = (
-        {"Authorization": f"Bearer {token}"} if token and _is_mdf_https_url(url) else {}
-    )
     for attempt in range(_UPLOAD_MAX_RETRIES + 1):
         try:
             with httpx.Client(
-                timeout=timeout, verify=ssl_verify, follow_redirects=True
+                timeout=timeout, verify=ssl_verify, follow_redirects=False
             ) as client:
-                with client.stream(
-                    "GET",
-                    url,
-                    headers=headers,
+                with _stream_https_get(
+                    client,
+                    validated_url,
+                    token=token,
+                    error_cls=RuntimeError,
                 ) as resp:
                     if resp.status_code in _UPLOAD_RETRY_STATUSES and attempt < _UPLOAD_MAX_RETRIES:
                         time.sleep(2 ** attempt)
                         continue
                     resp.raise_for_status()
 
-                    total = int(resp.headers.get("content-length", 0))
+                    total = _parse_content_length(resp.headers, 0)
                     bytes_received = 0
                     with open(dest_path, "wb") as f:
                         for chunk in resp.iter_bytes(chunk_size=_UPLOAD_CHUNK_SIZE):
@@ -919,7 +1023,7 @@ def _download_https_file(
                 time.sleep(2 ** attempt)
                 continue
             raise RuntimeError(
-                f"Failed to download {url} after {_UPLOAD_MAX_RETRIES + 1} attempts: {exc}"
+                f"Failed to download {validated_url} after {_UPLOAD_MAX_RETRIES + 1} attempts: {exc}"
             ) from exc
         else:
             return dest_path
@@ -1070,6 +1174,16 @@ class MDFAgent:
         if dry_run:
             return {"success": True, "payload": payload}
 
+        # S4 guard: never upload local files to public NCSA storage for
+        # restricted (non-public) datasets. Fail closed before auth/upload.
+        initial_local_sources, initial_unsupported = _split_data_sources(
+            payload.get("data_sources", [])
+        )
+        if initial_unsupported:
+            raise RuntimeError(_unsupported_scheme_message(initial_unsupported))
+        if initial_local_sources and is_restricted_acl(payload.get("acl")):
+            raise RuntimeError(RESTRICTED_LOCAL_UPLOAD_ERROR)
+
         # Backward compatibility: extract a bearer token if a legacy authorizer is passed.
         if authorizer is not None and token is None:
             header = authorizer.get_authorization_header()
@@ -1100,6 +1214,8 @@ class MDFAgent:
             local_sources, unsupported_sources = _split_data_sources(data_sources)
             if unsupported_sources:
                 raise RuntimeError(_unsupported_scheme_message(unsupported_sources))
+            if local_sources and is_restricted_acl(payload.get("acl")):
+                raise RuntimeError(RESTRICTED_LOCAL_UPLOAD_ERROR)
             if local_sources and not client._globus_data_token:
                 raise RuntimeError(_NO_DATA_TOKEN_MESSAGE)
 
@@ -1623,6 +1739,9 @@ class MDFAgent:
                 )
                 if candidate.get("success") and candidate.get("selected_method") != "transfer":
                     return anon_client, candidate, True
+            except ValueError:
+                anon_client.close()
+                raise
             except Exception as exc:
                 anonymous_failure = exc
             anon_client.close()
@@ -1735,8 +1854,13 @@ class MDFAgent:
         doi = _extract_doi(source_id)
         if doi:
             resolved_id = _resolve_doi(client, doi)
-            if resolved_id:
-                source_id = resolved_id
+            if not resolved_id:
+                return {
+                    "success": False,
+                    "status_code": 404,
+                    "error": f"No MDF dataset found for DOI {doi}",
+                }
+            source_id = resolved_id
 
         try:
             card_resp = _call_get_card(client, source_id, version=version, track=False)
@@ -2145,25 +2269,18 @@ class MDFAgent:
 
         downloaded = []
         timeout = httpx.Timeout(connect=30, read=300, write=300, pool=30)
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
             for finfo in file_urls:
-                url = finfo.get("url", "")
-                if not isinstance(url, str) or not url.lower().startswith("https://"):
-                    raise ValueError(
-                        f"Refusing to download non-HTTPS URL '{url}': only https:// URLs are supported"
-                    )
-                filename = finfo.get("filename", url.rsplit("/", 1)[-1])
+                raw_url = finfo.get("url", "")
+                validated_url = _require_https_url(raw_url, error_cls=ValueError)
+                filename = finfo.get("filename", validated_url.rsplit("/", 1)[-1])
                 dest = _safe_join(out, filename)
                 dest.parent.mkdir(parents=True, exist_ok=True)
 
-                total = finfo.get("size", 0)
-                with client.stream("GET", url) as resp:
+                total = _parse_content_length(None, finfo.get("size", 0))
+                with _stream_https_get(client, validated_url, token=None, error_cls=ValueError) as resp:
                     resp.raise_for_status()
-                    if resp.url and not str(resp.url).lower().startswith("https://"):
-                        raise ValueError(
-                            f"Refusing non-HTTPS redirect to '{resp.url}'"
-                        )
-                    total = int(resp.headers.get("content-length", total))
+                    total = _parse_content_length(resp.headers, total)
                     received = 0
                     with open(dest, "wb") as f:
                         for chunk in resp.iter_bytes(chunk_size=_UPLOAD_CHUNK_SIZE):

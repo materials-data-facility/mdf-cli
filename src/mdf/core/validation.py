@@ -11,9 +11,57 @@ Validation returns two lists:
 
 from __future__ import annotations
 
+import re
 from typing import List, Optional, Tuple
 
 from mdf.models.config import ManifestConfig
+
+
+_UUID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_BARE_UUID_RE = re.compile(rf"^{_UUID_PATTERN}$", re.IGNORECASE)
+_GROUP_URN_RE = re.compile(rf"^urn:globus:groups:id:{_UUID_PATTERN}$", re.IGNORECASE)
+_IDENTITY_URN_RE = re.compile(rf"^urn:globus:auth:identity:{_UUID_PATTERN}$", re.IGNORECASE)
+
+RESTRICTED_LOCAL_UPLOAD_ERROR = (
+    "Local file uploads are not supported for restricted datasets: local uploads are "
+    "staged to public NCSA storage. Use an external https:// data source for restricted "
+    "datasets until private storage is available."
+)
+
+
+def is_valid_acl_principal(entry: str) -> bool:
+    """True when ``entry`` is ``public``, a Globus group/identity URN, or a bare UUID."""
+    text = entry.strip()
+    if not text:
+        return False
+    if text.lower() == "public":
+        return True
+    return bool(
+        _GROUP_URN_RE.fullmatch(text)
+        or _IDENTITY_URN_RE.fullmatch(text)
+        or _BARE_UUID_RE.fullmatch(text)
+    )
+
+
+def find_bare_uuid_acl_entries(acl: Optional[List[str]]) -> List[str]:
+    """Return ACL entries that are bare UUIDs (matched as individual user identities)."""
+    if not isinstance(acl, list):
+        return []
+    found: List[str] = []
+    for entry in acl:
+        if isinstance(entry, str) and _BARE_UUID_RE.fullmatch(entry.strip()):
+            found.append(entry.strip())
+    return found
+
+
+def is_restricted_acl(acl: Optional[List[str]]) -> bool:
+    """True when ``acl`` is explicitly set to anything other than ``["public"]``."""
+    if acl is None:
+        return False
+    if not isinstance(acl, list):
+        return True
+    cleaned = [entry.strip().lower() for entry in acl if isinstance(entry, str) and entry.strip()]
+    return cleaned != ["public"]
 
 
 def validate_acl(
@@ -29,16 +77,18 @@ def validate_acl(
     if dataset_acl is not None:
         errors.append(
             "Legacy field 'dataset_acl' is not supported by MDF v2 (it would be ignored "
-            "and default to public). Use 'acl' instead (e.g. acl: [\"public\"] or "
-            "acl: [\"<globus-group-uuid>\"])."
+            "and default to public). Use 'acl' instead: acl: [\"public\"], "
+            "acl: [\"urn:globus:groups:id:<uuid>\"] for a Globus Group, or "
+            "acl: [\"urn:globus:auth:identity:<uuid>\"] (or bare UUID) for an individual user identity."
         )
 
     if acl is not None:
         if not isinstance(acl, list) or len(acl) == 0:
             errors.append(
                 "Invalid 'acl': cannot be empty (an empty list would fail open to public). "
-                "Set acl: [\"public\"] for a public dataset or acl: [\"<globus-group-uuid>\"] "
-                "for restricted access."
+                "Set acl: [\"public\"] for a public dataset, "
+                "acl: [\"urn:globus:groups:id:<uuid>\"] for a Globus Group, or "
+                "acl: [\"urn:globus:auth:identity:<uuid>\"] (or bare UUID) for an individual user identity."
             )
         else:
             cleaned: List[str] = []
@@ -47,15 +97,25 @@ def validate_acl(
                 if not isinstance(entry, str) or not entry.strip():
                     has_blank = True
                 else:
-                    cleaned.append(entry.strip().lower())
+                    cleaned.append(entry.strip())
             if has_blank:
                 errors.append(
                     "Invalid 'acl': entries cannot be empty or whitespace-only."
                 )
-            elif "public" in cleaned and any(item != "public" for item in cleaned):
-                errors.append(
-                    "Invalid 'acl': cannot mix 'public' with restricted group IDs/UUIDs."
-                )
+            else:
+                lowered = [item.lower() for item in cleaned]
+                if "public" in lowered and any(item != "public" for item in lowered):
+                    errors.append(
+                        "Invalid 'acl': cannot mix 'public' with restricted principals "
+                        "(Globus group URNs or user identities)."
+                    )
+                for item in cleaned:
+                    if not is_valid_acl_principal(item):
+                        errors.append(
+                            f"Invalid 'acl' entry {item!r}: expected 'public', "
+                            "'urn:globus:groups:id:<uuid>' (Globus Group), or "
+                            "'urn:globus:auth:identity:<uuid>' (or bare UUID for an individual user identity)."
+                        )
 
     return errors
 

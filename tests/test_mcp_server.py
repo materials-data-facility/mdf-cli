@@ -248,7 +248,8 @@ class TestGetDatasetCard:
         assert kwargs["track"] is False
 
     def test_falls_back_to_the_normal_card(self, fake_client):
-        client = fake_client(get_card_agent=NOT_FOUND, get_card=CARD_RESPONSE)
+        unsupported_format = ApiResult({"detail": "Unsupported format"}, status_code=422)
+        client = fake_client(get_card_agent=unsupported_format, get_card=CARD_RESPONSE)
         out = mcp_server.get_dataset_card("foundry_wei_atom_locating_benchmark")
         assert out["format"] == "card"
         assert out["version"] == "1.1"
@@ -257,6 +258,18 @@ class TestGetDatasetCard:
             ("get_card", "agent"),
             ("get_card", None),
         ]
+
+    def test_does_not_fall_back_on_not_found_or_network_error(self, fake_client):
+        client_404 = fake_client(get_card_agent=NOT_FOUND, get_card=CARD_RESPONSE)
+        out_404 = mcp_server.get_dataset_card("missing_ds")
+        assert out_404["error"]["kind"] == "not_found"
+        assert len(client_404.calls) == 1
+
+        net_err = ApiResult({"success": False, "error": "Connection failed"})
+        client_net = fake_client(get_card_agent=net_err, get_card=CARD_RESPONSE)
+        out_net = mcp_server.get_dataset_card("ds_net")
+        assert out_net["error"]["kind"] == "network"
+        assert len(client_net.calls) == 1
 
     def test_version_is_forwarded(self, fake_client):
         client = fake_client(get_card_agent=AGENT_CARD_RESPONSE)

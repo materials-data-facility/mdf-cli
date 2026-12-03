@@ -60,10 +60,12 @@ SERVER_INSTRUCTIONS = (
     "datasets. Use search_datasets to find datasets (omit the query to browse the "
     "newest ones; the returned facets show the exact values accepted by the year, "
     "organization, author, keyword and domain filters), then get_dataset_card for "
-    "full metadata, list_files/get_sample to see what is inside, get_versions for "
-    "version history, and get_citation when the user needs to cite it. resolve_doi "
-    "turns a DOI into the MDF source_id the other tools take. These tools are "
-    "read-only: publishing a dataset is done by the researcher with the `mdf` CLI "
+    "full metadata, list_files/get_sample to see what is inside, get_versions and "
+    "diff_versions for version history and changes between versions, get_related "
+    "to find related datasets by shared authors or embedding similarity, and "
+    "get_citation when the user needs to cite it. resolve_doi turns a DOI into "
+    "the MDF source_id the other tools take. These 9 tools are read-only: "
+    "publishing a dataset is done by the researcher with the `mdf` CLI "
     "(`mdf publish`), never by this server."
 )
 
@@ -80,6 +82,8 @@ _MAX_FACET_VALUES = 5
 #: Caps on list-shaped payloads, so one tool call cannot flood a context window.
 _MAX_FILES = 200
 _MAX_SAMPLE_ROWS = 20
+#: Cap per preview line / sample cell string so one wide row cannot flood context.
+_MAX_SAMPLE_CELL_CHARS = 500
 
 CITATION_FORMATS = ("apa", "bibtex", "ris", "datacite")
 
@@ -335,6 +339,17 @@ def _cap_list(payload: Dict[str, Any], key: str, limit: int) -> Dict[str, Any]:
     return dict(payload)
 
 
+def _truncate_sample_item(value: Any, limit: int = _MAX_SAMPLE_CELL_CHARS) -> Any:
+    """Cap string lengths inside a sample row/line to prevent context-window floods."""
+    if isinstance(value, str):
+        return _truncate(value, limit)
+    if isinstance(value, dict):
+        return {k: _truncate_sample_item(v, limit) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_truncate_sample_item(v, limit) for v in value]
+    return value
+
+
 # ----------------------------------------------------------------------
 # Tool argument annotations
 # ----------------------------------------------------------------------
@@ -443,15 +458,17 @@ def _card_payload(source_id: str, version: Optional[str]) -> Any:
     except (TypeError, ValueError):
         has_format = False
 
-    result = None
     if has_format:
-        try:
-            result = _call_with_track_false(
-                client.get_card, source_id, version=version, format="agent"
-            )
-        except Exception:  # pragma: no cover - transport errors are already ApiResults
-            result = None
-        if result is not None and _is_success(result):
+        from mdf.core.errors import status_code_of
+
+        result = _call_with_track_false(
+            client.get_card, source_id, version=version, format="agent"
+        )
+        if _is_success(result):
+            return result
+        # Only fall back to the standard card when the server explicitly rejects
+        # the `format=agent` query parameter (HTTP 400/422), not on 404/network.
+        if status_code_of(result) not in (400, 422):
             return result
     return _call_with_track_false(client.get_card, source_id, version=version)
 
@@ -559,6 +576,10 @@ def get_sample(source_id: Annotated[str, _SOURCE_ID]) -> Dict[str, Any]:
     payload = dict(result)
     for key in ("sample_rows", "preview_lines", "rows", "sample", "records"):
         payload = _cap_list(payload, key, _MAX_SAMPLE_ROWS)
+        if key in payload and isinstance(payload[key], list):
+            payload[key] = [_truncate_sample_item(entry) for entry in payload[key]]
+        elif key in payload and isinstance(payload[key], str):
+            payload[key] = _truncate(payload[key], _MAX_SAMPLE_CELL_CHARS)
     payload.setdefault("source_id", source_id)
     return payload
 
@@ -708,12 +729,13 @@ def resolve_doi(
 
     from mdf.core.backend_client import site_url_for
 
-    site = site_url_for(_SETTINGS["service"], _SETTINGS["api_url"]) or "https://materialsdatafacility.org"
+    site = site_url_for(_SETTINGS["service"], _SETTINGS["api_url"])
     payload: Dict[str, Any] = {
         "doi": normalized,
         "source_id": source_id,
-        "landing_url": f"{site}/detail/{source_id}",
     }
+    if site:
+        payload["landing_url"] = f"{site}/detail/{source_id}"
     card = _call_with_track_false(client.get_card, source_id)
     if _is_success(card):
         details = card.get("card") if isinstance(card.get("card"), dict) else card

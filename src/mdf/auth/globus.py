@@ -295,11 +295,15 @@ def get_authorizer(
     return app.get_authorizer(resource_server)
 
 
+def _default_token_path() -> Path:
+    return Path.home() / ".config" / "mdf" / "tokens.json"
+
+
 def get_authorizer_for_scopes(
     scopes: list[str],
     client_id: Optional[str] = None,
     app_name: str = APP_NAME,
-    token_path: Path = DEFAULT_TOKEN_PATH,
+    token_path: Optional[Path] = None,
     no_browser: bool = False,
     interactive: Optional[bool] = None,
 ) -> dict[str, AccessTokenAuthorizer | RefreshTokenAuthorizer]:
@@ -320,6 +324,7 @@ def get_authorizer_for_scopes(
         AuthRequired: If a login is needed and prompting is not allowed.
     """
     client_id = client_id or MDF_AGENT_CLIENT_ID
+    token_path = token_path or _default_token_path()
 
     core_config.ensure_config_dir(token_path.parent)
     storage = JSONTokenStorage(str(token_path))
@@ -351,7 +356,7 @@ def get_authorizer_for_scopes(
 
 
 def logout(
-    token_path: Path = DEFAULT_TOKEN_PATH,
+    token_path: Optional[Path] = None,
     client_id: Optional[str] = None,
 ) -> bool:
     """Revoke (best-effort) and clear cached tokens.
@@ -363,7 +368,11 @@ def logout(
     Returns:
         True if tokens were cleared, False if no tokens existed.
     """
-    if not token_path.exists() and not token_path.is_symlink():
+    token_path = token_path or _default_token_path()
+    try:
+        if not token_path.exists() and not token_path.is_symlink():
+            return False
+    except OSError:
         return False
 
     if not token_path.is_symlink():
@@ -393,7 +402,7 @@ def login_required_for(
     *,
     service: str | None = None,
     client_id: Optional[str] = None,
-    token_path: Path = DEFAULT_TOKEN_PATH,
+    token_path: Optional[Path] = None,
 ) -> bool:
     """Check if login is required for a set of scopes.
 
@@ -410,7 +419,11 @@ def login_required_for(
     Returns:
         True if login is required (tokens missing/insufficient), False otherwise.
     """
-    if not token_path.exists():
+    token_path = token_path or _default_token_path()
+    try:
+        if not token_path.exists():
+            return True
+    except OSError:
         return True
 
     if scopes is None:
@@ -431,7 +444,7 @@ def login_required_for(
 def is_logged_in(
     service_instance: Optional[str] = None,
     client_id: Optional[str] = None,
-    token_path: Path = DEFAULT_TOKEN_PATH,
+    token_path: Optional[Path] = None,
 ) -> bool:
     """Check if user has valid cached tokens.
 

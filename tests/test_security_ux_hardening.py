@@ -380,26 +380,45 @@ class TestAclHardening:
     def test_publish_direct_mode_acl_flag_and_visibility_display(self, tmp_path: Path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         (tmp_path / "d.csv").write_text("a\n1\n")
-        group_id = "11111111-2222-3333-4444-555555555555"
+        group_urn = "urn:globus:groups:id:11111111-2222-3333-4444-555555555555"
 
-        # Restricted ACL via --acl
+        # Restricted ACL via --acl with external https:// source (allowed by S4)
         res = runner.invoke(
             app,
-            ["publish", "d.csv", "-t", "Private Data", "-a", "Jane", "--acl", group_id],
+            [
+                "publish",
+                "https://example.org/data.csv",
+                "-t",
+                "Private Data",
+                "-a",
+                "Jane",
+                "--acl",
+                group_urn,
+            ],
         )
         assert res.exit_code == EXIT_OK, res.stdout
         assert "Visibility" in res.stdout
         assert "restricted" in res.stdout
-        assert group_id in res.stdout
+        assert group_urn in res.stdout
 
         # JSON dry-run includes acl in payload and visibility in preflight
         res_json = runner.invoke(
             app,
-            ["publish", "d.csv", "-t", "Private Data", "-a", "Jane", "--acl", group_id, "--json"],
+            [
+                "publish",
+                "https://example.org/data.csv",
+                "-t",
+                "Private Data",
+                "-a",
+                "Jane",
+                "--acl",
+                group_urn,
+                "--json",
+            ],
         )
-        assert res_json.exit_code == EXIT_OK
+        assert res_json.exit_code == EXIT_OK, res_json.stdout
         body = json.loads(res_json.stdout)
-        assert body["payload"]["acl"] == [group_id]
+        assert body["payload"]["acl"] == [group_urn]
         assert body["preflight"]["visibility"]["mode"] == "restricted"
 
         # Default (no --acl) prominently shows public default
@@ -1425,3 +1444,586 @@ class TestPass2McpUpgrades:
         monkeypatch.setattr("mdf.core.agent._resolve_doi", lambda _c, _d: "ds_stg")
         resolved = mcp_server.resolve_doi("10.18126/ds_stg")
         assert resolved["landing_url"] == "https://staging.materialsdatafacility.org/detail/ds_stg"
+
+
+# ===========================================================================
+# Pass 3 — Post-Handoff Re-Review Cutover Blockers & Sprint B Polish
+# ===========================================================================
+
+
+class TestR1RestrictedLocalUploadGuard:
+    GROUP_URN = "urn:globus:groups:id:11111111-2222-3333-4444-555555555555"
+
+    def test_preflight_blocks_local_file_and_autoscan_for_restricted_acl(self, tmp_path: Path):
+        (tmp_path / "secret.csv").write_text("x\n1\n")
+
+        # Explicit local file
+        m_file = ManifestConfig(
+            title="Private",
+            authors=["Jane Doe"],
+            data_sources=["secret.csv"],
+            acl=[self.GROUP_URN],
+        )
+        pf_file = run_preflight(m_file, root=tmp_path, service="staging", submit=False)
+        assert pf_file["success"] is False
+        assert any(
+            i["severity"] == "blocking" and "public NCSA storage" in i["message"]
+            for i in pf_file["issues"]
+        ), pf_file["issues"]
+
+        # Auto-scan local files (no data_sources specified)
+        m_auto = ManifestConfig(
+            title="Private Auto",
+            authors=["Jane Doe"],
+            acl=[self.GROUP_URN],
+        )
+        pf_auto = run_preflight(m_auto, root=tmp_path, service="staging", submit=False)
+        assert pf_auto["success"] is False
+        assert any(
+            i["severity"] == "blocking" and "public NCSA storage" in i["message"]
+            for i in pf_auto["issues"]
+        ), pf_auto["issues"]
+
+        # External https:// source IS allowed
+        m_https = ManifestConfig(
+            title="Private Remote",
+            authors=["Jane Doe"],
+            data_sources=["https://example.org/private/data.csv"],
+            acl=[self.GROUP_URN],
+        )
+        pf_https = run_preflight(m_https, root=tmp_path, service="staging", submit=False)
+        assert pf_https["success"] is True, pf_https["issues"]
+
+        # Metadata-only update IS allowed
+        m_meta = ManifestConfig(
+            title="Private Meta Update",
+            authors=["Jane Doe"],
+            update_metadata_only=True,
+            acl=[self.GROUP_URN],
+        )
+        pf_meta = run_preflight(m_meta, root=tmp_path, service="staging", submit=False)
+        assert pf_meta["success"] is True, pf_meta["issues"]
+
+    def test_agent_publish_blocks_restricted_local_upload_before_uploading(
+        self, tmp_path: Path, monkeypatch
+    ):
+        (tmp_path / "secret.csv").write_text("x\n1\n")
+        uploaded: List[Any] = []
+        auth_called: List[bool] = []
+
+        monkeypatch.setattr(
+            agent_mod,
+            "_upload_local_files",
+            lambda *a, **k: uploaded.append((a, k)),
+        )
+        monkeypatch.setattr(
+            BackendClient,
+            "authenticated",
+            classmethod(lambda cls, **k: auth_called.append(True)),
+        )
+
+        agent = MDFAgent(
+            root=tmp_path,
+            manifest=ManifestConfig(
+                title="Private",
+                authors=["Jane Doe"],
+                data_sources=["secret.csv"],
+                acl=[self.GROUP_URN],
+            ),
+        )
+        with pytest.raises(RuntimeError, match="public NCSA storage"):
+            agent.publish(dry_run=False)
+        assert uploaded == []
+        assert auth_called == []
+
+    def test_upload_local_files_uses_full_32_hex_uuid4(self, tmp_path: Path, monkeypatch):
+        data_file = tmp_path / "data.csv"
+        data_file.write_text("a,b\n1,2\n")
+        seen_dests: List[str] = []
+
+        def fake_put(local_path, dest_path, data_token, progress_callback=None):
+            seen_dests.append(dest_path)
+            return f"globus://{NCSA_UUID}{dest_path}"
+
+        monkeypatch.setattr(agent_mod, "_https_put_file", fake_put)
+        _upload_local_files([str(data_file)], data_token="tok", source_id=None)
+        assert len(seen_dests) == 1
+        # /tmp/_uploads/<32-char hex>/data.csv
+        parts = seen_dests[0].strip("/").split("/")
+        assert parts[0] == "tmp" and parts[1] == "_uploads"
+        assert len(parts[2]) == 32
+        assert all(c in "0123456789abcdef" for c in parts[2])
+
+
+class TestR4AclHelpValidationAndBareUuidWarning:
+    UUID = "11111111-2222-3333-4444-555555555555"
+
+    @pytest.mark.parametrize("cmd", [["publish", "--help"], ["check", "--help"]])
+    def test_cli_acl_help_specifies_group_urn_without_emoji_corruption(self, cmd: List[str]):
+        res = runner.invoke(app, cmd)
+        assert res.exit_code == EXIT_OK
+        assert "urn:globus:groups:id:<uuid>" in res.stdout
+        assert "urn:globus:auth:identity:<uuid>" in res.stdout
+        assert "Globus group UUID" not in res.stdout
+        assert "🆔" not in res.stdout
+
+    @pytest.mark.parametrize(
+        "acl,valid",
+        [
+            (["public"], True),
+            ([f"urn:globus:groups:id:{UUID}"], True),
+            ([f"urn:globus:auth:identity:{UUID}"], True),
+            ([UUID], True),
+            ([f"urn:globus:group:id:{UUID}"], False),  # singular typo
+            (["my-lab-group"], False),
+            (["urn:globus:groups:id:not-a-uuid"], False),
+            (["urn:globus:auth:identity:12345"], False),
+        ],
+    )
+    def test_validate_acl_enforces_principal_format(self, acl: List[str], valid: bool):
+        from mdf.core.validation import validate_acl
+
+        errors = validate_acl(acl)
+        if valid:
+            assert errors == [], errors
+        else:
+            assert errors, f"Expected error for {acl!r}"
+            assert any("urn:globus:groups:id:<uuid>" in e for e in errors)
+
+    def test_preflight_warns_on_bare_uuid_and_stays_quiet_on_urn(self, tmp_path: Path):
+        m_bare = ManifestConfig(
+            title="Private",
+            authors=["Jane"],
+            data_sources=["https://example.org/d.csv"],
+            acl=[self.UUID],
+        )
+        pf_bare = run_preflight(m_bare, root=tmp_path, service="staging", submit=False)
+        assert pf_bare["success"] is True
+        bare_warnings = [
+            i for i in pf_bare["issues"]
+            if i["severity"] == "warning" and "bare UUID" in i["message"]
+        ]
+        assert len(bare_warnings) == 1
+        assert f"urn:globus:groups:id:{self.UUID}" in bare_warnings[0]["hint"]
+
+        m_group = ManifestConfig(
+            title="Private Group",
+            authors=["Jane"],
+            data_sources=["https://example.org/d.csv"],
+            acl=[f"urn:globus:groups:id:{self.UUID}"],
+        )
+        pf_group = run_preflight(m_group, root=tmp_path, service="staging", submit=False)
+        assert pf_group["success"] is True
+        assert not any("bare UUID" in i["message"] for i in pf_group["issues"])
+
+
+class TestR5ValueErrorUnresolvedDoiAndWatch:
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["show", "../bad", "--json"],
+            ["show", "foo/bar", "--json"],
+            ["search", "--api-url", "http://example.com", "--json"],
+            ["list", "--service", "bogus", "--json"],
+            ["whoami", "--service", "bogus", "--json"],
+        ],
+    )
+    def test_value_errors_return_json_validation_envelope_and_exit_usage(
+        self, argv: List[str], monkeypatch
+    ):
+        monkeypatch.delenv(ALLOW_INSECURE_HTTP_ENV, raising=False)
+        res = runner.invoke(app, argv)
+        assert res.exit_code == EXIT_USAGE, (argv, res.stdout, res.exception)
+        body = json.loads(res.stdout)
+        assert body["success"] is False
+        assert body["error"]["kind"] == "validation"
+
+    def test_invalid_source_id_human_mode_prints_error_panel_not_traceback(self):
+        res = runner.invoke(app, ["show", "../bad"])
+        assert res.exit_code == EXIT_USAGE
+        assert "Invalid input" in res.stdout
+        assert "Traceback" not in res.stdout
+
+    def test_clone_invalid_source_id_returns_validation_not_auth_required(self, monkeypatch):
+        monkeypatch.setattr("mdf.auth.globus.is_logged_in", lambda **k: False)
+        monkeypatch.delenv("MDF_CONNECT_TOKEN", raising=False)
+        monkeypatch.delenv("MDF_CLIENT_ID", raising=False)
+        monkeypatch.delenv("MDF_CLIENT_SECRET", raising=False)
+
+        res = runner.invoke(app, ["clone", "foo/bar", "--plan", "--json"])
+        assert res.exit_code == EXIT_USAGE, (res.stdout, res.exception)
+        body = json.loads(res.stdout)
+        assert body["success"] is False
+        assert body["error"]["kind"] == "validation"
+
+    def test_unresolved_doi_exits_not_found_instead_of_value_error(self, monkeypatch):
+        from mdf.cli.formatting import EXIT_NOT_FOUND
+
+        card_calls: List[str] = []
+
+        class _Client:
+            def close(self):
+                return None
+
+            def search(self, *a, **k):
+                return ApiResult({"results": []}, 200)
+
+            def get_card(self, source_id, version=None, **kwargs):
+                card_calls.append(source_id)
+                return ApiResult({"detail": "Not found"}, 404)
+
+        monkeypatch.setattr("mdf.cli.formatting.read_client", lambda **k: _Client())
+
+        res_json = runner.invoke(app, ["show", "10.18126/does-not-exist", "--json"])
+        assert res_json.exit_code == EXIT_NOT_FOUND, res_json.stdout
+        body = json.loads(res_json.stdout)
+        assert body["success"] is False
+        assert body["error"]["kind"] == "not_found"
+        assert "10.18126/does-not-exist" not in card_calls
+
+        res_human = runner.invoke(app, ["show", "10.18126/does-not-exist"])
+        assert res_human.exit_code == EXIT_NOT_FOUND
+        assert "10.18126/does-not-exist" in res_human.stdout
+
+    @pytest.mark.parametrize(
+        "status_code,expected_exit,expected_kind",
+        [
+            (401, 4, "auth"),
+            (403, 4, "forbidden"),
+            (404, 3, "not_found"),
+            (500, 5, "server"),
+        ],
+    )
+    def test_watch_submission_terminates_immediately_on_http_errors(
+        self, monkeypatch, capsys, status_code: int, expected_exit: int, expected_kind: str
+    ):
+        from mdf.cli.commands._shared import _watch_submission
+
+        sleeps: List[float] = []
+        polls: List[int] = []
+        monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
+
+        class _ErrClient:
+            def close(self):
+                return None
+
+            def status(self, source_id, version=None):
+                polls.append(1)
+                return ApiResult({"detail": f"HTTP {status_code} failure"}, status_code=status_code)
+
+        monkeypatch.setattr(
+            "mdf.core.backend_client.BackendClient.authenticated",
+            classmethod(lambda cls, **k: _ErrClient()),
+        )
+
+        rc = _watch_submission(
+            "ds_missing",
+            interval=5,
+            timeout=1800,
+            service="staging",
+            api_url=None,
+            token="tok",
+            dev_user=None,
+            json_output=True,
+        )
+        assert rc == expected_exit
+        assert len(polls) == 1
+        assert sleeps == []
+        out = json.loads(capsys.readouterr().out.strip())
+        assert out["success"] is False
+        assert out["error"]["kind"] == expected_kind
+
+    def test_watch_submission_propagates_value_error_immediately(self, monkeypatch):
+        from mdf.cli.commands._shared import _watch_submission
+
+        sleeps: List[float] = []
+        monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
+
+        class _BadIdClient:
+            def close(self):
+                return None
+
+            def status(self, source_id, version=None):
+                raise ValueError(f"Invalid source_id: {source_id!r}")
+
+        monkeypatch.setattr(
+            "mdf.core.backend_client.BackendClient.authenticated",
+            classmethod(lambda cls, **k: _BadIdClient()),
+        )
+
+        with pytest.raises(ValueError, match="Invalid source_id"):
+            _watch_submission(
+                "foo/bar",
+                interval=5,
+                timeout=1800,
+                service="staging",
+                api_url=None,
+                token="tok",
+                dev_user=None,
+                json_output=True,
+            )
+        assert sleeps == []
+
+
+class TestR8ManualHttpsRedirectLoop:
+    _REAL_HTTPX_CLIENT = httpx.Client
+
+    @classmethod
+    def _patch_mock_httpx(cls, monkeypatch, handler):
+        real_client = cls._REAL_HTTPX_CLIENT
+
+        def _make_client(*args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            return real_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "Client", _make_client)
+
+    def test_download_https_file_blocks_http_and_file_redirects_before_next_hop(
+        self, tmp_path: Path, monkeypatch
+    ):
+        for bad_target in ("http://evil.example/payload", "file:///etc/passwd"):
+            seen_urls: List[str] = []
+
+            def handler(request: httpx.Request, target=bad_target) -> httpx.Response:
+                seen_urls.append(str(request.url))
+                return httpx.Response(302, headers={"Location": target})
+
+            self._patch_mock_httpx(monkeypatch, handler)
+            with pytest.raises(RuntimeError, match="non-HTTPS redirect"):
+                agent_mod._download_https_file(
+                    "https://zenodo.org/files/a.csv", tmp_path / "a.csv", "tok"
+                )
+            assert seen_urls == ["https://zenodo.org/files/a.csv"]
+
+    def test_download_https_file_caps_redirects_handles_bad_content_length_and_empty_url(
+        self, tmp_path: Path, monkeypatch
+    ):
+        # Empty URL rejected before any network call
+        with pytest.raises(RuntimeError, match="empty URL"):
+            agent_mod._download_https_file("", tmp_path / "a.csv", "tok")
+
+        # >5 redirect hops rejected
+        hop_count = {"n": 0}
+
+        def loop_handler(request: httpx.Request) -> httpx.Response:
+            hop_count["n"] += 1
+            return httpx.Response(
+                302, headers={"Location": f"https://example.org/hop/{hop_count['n']}"}
+            )
+
+        self._patch_mock_httpx(monkeypatch, loop_handler)
+        with pytest.raises(RuntimeError, match="Too many redirects"):
+            agent_mod._download_https_file(
+                "https://example.org/start", tmp_path / "loop.bin", "tok"
+            )
+        assert hop_count["n"] == 6  # initial + 5 hops, 6th redirect rejected
+
+        # Non-integer Content-Length does not crash
+        def weird_cl_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"Content-Length": "not-an-int"}, content=b"ok")
+
+        self._patch_mock_httpx(monkeypatch, weird_cl_handler)
+        out = agent_mod._download_https_file(
+            "https://example.org/file.bin", tmp_path / "weird.bin", "tok"
+        )
+        assert out.read_bytes() == b"ok"
+
+    def test_import_external_follows_real_https_302_and_blocks_http_downgrade(
+        self, tmp_path: Path, monkeypatch
+    ):
+        class _FakeAdapter:
+            def name(self):
+                return "Zenodo"
+
+        monkeypatch.setattr("mdf.importers.registry.resolve_adapter", lambda _id: _FakeAdapter())
+
+        # 1. Real HTTPS -> HTTPS 302 succeeds (even with non-int Content-Length)
+        visited: List[str] = []
+
+        def ok_redirect(request: httpx.Request) -> httpx.Response:
+            visited.append(str(request.url))
+            if request.url.host == "zenodo.org":
+                return httpx.Response(302, headers={"Location": "https://s3.example.org/data.csv"})
+            return httpx.Response(
+                200, headers={"Content-Length": "bogus"}, content=b"col1,col2\n1,2\n"
+            )
+
+        self._patch_mock_httpx(monkeypatch, ok_redirect)
+        res = MDFAgent().import_external(
+            "zenodo:123",
+            output_dir=str(tmp_path / "ok_import"),
+            metadata={
+                "title": "Redirected",
+                "file_urls": [{"url": "https://zenodo.org/files/data.csv", "filename": "data.csv"}],
+            },
+        )
+        assert res["success"] is True
+        assert (tmp_path / "ok_import" / "data.csv").read_bytes() == b"col1,col2\n1,2\n"
+        assert visited == [
+            "https://zenodo.org/files/data.csv",
+            "https://s3.example.org/data.csv",
+        ]
+
+        # 2. Real 302 https -> http downgrade blocked BEFORE contacting http host
+        downgrade_visited: List[str] = []
+
+        def downgrade_redirect(request: httpx.Request) -> httpx.Response:
+            downgrade_visited.append(str(request.url))
+            return httpx.Response(302, headers={"Location": "http://insecure.example/data.csv"})
+
+        self._patch_mock_httpx(monkeypatch, downgrade_redirect)
+        with pytest.raises(ValueError, match="non-HTTPS redirect"):
+            MDFAgent().import_external(
+                "zenodo:123",
+                output_dir=str(tmp_path / "bad_import"),
+                metadata={
+                    "title": "Downgraded",
+                    "file_urls": [
+                        {"url": "https://zenodo.org/files/data.csv", "filename": "data.csv"}
+                    ],
+                },
+            )
+        assert downgrade_visited == ["https://zenodo.org/files/data.csv"]
+
+        # 3. Empty url="" rejected
+        with pytest.raises(ValueError, match="empty URL"):
+            MDFAgent().import_external(
+                "zenodo:123",
+                output_dir=str(tmp_path / "empty_import"),
+                metadata={"title": "Empty", "file_urls": [{"url": "", "filename": "a.csv"}]},
+            )
+
+
+class TestSprintBPolishAndRegressions:
+    def test_multi_directory_local_upload_prefixes_dest_path_and_avoids_false_collision(
+        self, tmp_path: Path, monkeypatch
+    ):
+        run1 = tmp_path / "run1"
+        run2 = tmp_path / "run2"
+        run1.mkdir()
+        run2.mkdir()
+        (run1 / "data.csv").write_text("run1\n")
+        (run2 / "data.csv").write_text("run2\n")
+
+        uploaded_paths: List[str] = []
+
+        def fake_put(local_path, dest_path, data_token, progress_callback=None):
+            if not dest_path.endswith("/.mdf/data.zip"):
+                uploaded_paths.append(dest_path)
+            return f"globus://{NCSA_UUID}{dest_path}"
+
+        monkeypatch.setattr(agent_mod, "_https_put_file", fake_put)
+        res = _upload_local_files([str(run1), str(run2)], data_token="tok", source_id="ds1")
+        assert sorted(uploaded_paths) == [
+            "/mdf_open/ds1/run1/data.csv",
+            "/mdf_open/ds1/run2/data.csv",
+        ]
+        assert len(res.data_sources) == 2
+
+    def test_config_load_and_root_callback_survive_permission_error(self, tmp_path: Path, monkeypatch):
+        class _DeniedPath(type(tmp_path)):
+            def exists(self, *args, **kwargs):
+                raise PermissionError("Operation not permitted")
+
+            def is_symlink(self):
+                raise PermissionError("Operation not permitted")
+
+        cfg = core_config.GlobalConfig(path=_DeniedPath(tmp_path / "config.json"))
+        assert cfg.data == {}
+
+        monkeypatch.setattr(
+            core_config,
+            "saved_token_path",
+            lambda: _DeniedPath(tmp_path / "access_tokens.json"),
+        )
+        assert core_config.load_saved_token("https://example.org") is None
+
+        orig_exists = Path.exists
+
+        def _deny_mdf_cfg(self, *args, **kwargs):
+            if self.name == "config.json" and self.parent.name == "mdf":
+                raise PermissionError("Operation not permitted")
+            return orig_exists(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "exists", _deny_mdf_cfg)
+        res = runner.invoke(app, [])
+        assert res.exit_code == EXIT_OK
+
+    def test_search_renders_dict_authors_cleanly(self, monkeypatch):
+        class _Client:
+            def close(self):
+                return None
+
+            def search(self, *a, **k):
+                return ApiResult(
+                    {
+                        "success": True,
+                        "total": 1,
+                        "results": [
+                            {
+                                "source_id": "ds_dict_authors",
+                                "title": "Dict Authors Dataset",
+                                "authors": [
+                                    {"name": "Jane Doe", "affiliations": ["MIT"]},
+                                    {"given_name": "Alan", "family_name": "Turing"},
+                                ],
+                            }
+                        ],
+                    },
+                    200,
+                )
+
+        monkeypatch.setattr("mdf.cli.formatting.read_client", lambda **k: _Client())
+        res = runner.invoke(app, ["search", "dict"])
+        assert res.exit_code == EXIT_OK, res.stdout
+        assert "Jane Doe; Turing, Alan" in res.stdout
+        assert "'affiliations'" not in res.stdout
+
+    def test_mcp_instructions_help_sample_cell_cap_and_custom_api_url_resolve_doi(
+        self, monkeypatch
+    ):
+        # All 9 tools documented in SERVER_INSTRUCTIONS and `mdf mcp serve --help`
+        for tool_name in mcp_server.TOOL_NAMES:
+            assert tool_name in mcp_server.SERVER_INSTRUCTIONS
+        serve_help = runner.invoke(app, ["mcp", "serve", "--help"])
+        assert serve_help.exit_code == EXIT_OK
+        for tool_name in ("get_related", "diff_versions", "search_datasets", "resolve_doi"):
+            assert tool_name in serve_help.stdout
+
+        # get_sample caps per-line and per-cell length
+        giant = "A" * 2000
+
+        class _SampleClient:
+            def dataset_sample(self, source_id, *, track=None):
+                return {
+                    "success": True,
+                    "preview_lines": [giant],
+                    "sample_rows": [{"col": giant, "count": 7}],
+                }
+
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: _SampleClient())
+        out = mcp_server.get_sample("ds1")
+        assert len(out["preview_lines"][0]) <= mcp_server._MAX_SAMPLE_CELL_CHARS
+        assert out["preview_lines"][0].endswith("…")
+        assert len(out["sample_rows"][0]["col"]) <= mcp_server._MAX_SAMPLE_CELL_CHARS
+        assert out["sample_rows"][0]["count"] == 7
+
+        # resolve_doi omits landing_url when site_url_for returns None (custom --api-url)
+        class _DoiClient:
+            def get_card(self, source_id, *, track=None):
+                return {"success": True, "card": {"title": "Custom", "version": "1.0"}}
+
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: _DoiClient())
+        monkeypatch.setattr(
+            mcp_server,
+            "_SETTINGS",
+            {"service": None, "api_url": "https://custom.mdf.example/api"},
+        )
+        monkeypatch.setattr("mdf.core.agent._resolve_doi", lambda _c, _d: "ds_custom")
+        resolved = mcp_server.resolve_doi("10.18126/ds_custom")
+        assert resolved["source_id"] == "ds_custom"
+        assert "landing_url" not in resolved
+
+    def test_backend_client_locks_follow_redirects_false(self):
+        with BackendClient(base_url=_V2_API_URLS["staging"]) as client:
+            assert client._client.follow_redirects is False
