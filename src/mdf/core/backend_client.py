@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -446,6 +447,120 @@ class BackendClient:
 
     def submit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._request("POST", "/submit", json_data=payload)
+
+    # --- Dataset cover photos (non-versioned) ---
+
+    def get_cover_upload_url(
+        self,
+        *,
+        content_type: str,
+        size_bytes: Optional[int] = None,
+        filename: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"content_type": content_type}
+        if size_bytes is not None:
+            body["size_bytes"] = int(size_bytes)
+        if filename:
+            body["filename"] = filename
+        return self._request("POST", "/covers/upload-url", json_data=body)
+
+    def upload_cover_file(self, path: Union[str, Path]) -> Dict[str, Any]:
+        """Validate and upload a local cover image to S3 staging, returning ``upload_id``."""
+        import mimetypes
+
+        file_path = Path(path).expanduser()
+        if not file_path.is_file():
+            return ApiResult({"success": False, "error": f"Cover photo file not found: {file_path}"})
+
+        ext = file_path.suffix.lower()
+        ext_to_mime = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+        }
+        content_type = ext_to_mime.get(ext) or (mimetypes.guess_type(str(file_path))[0] or "")
+        if content_type not in ("image/jpeg", "image/png", "image/webp"):
+            return ApiResult({
+                "success": False,
+                "error": f"Unsupported cover image format '{ext or content_type}'. Use JPEG, PNG, or WebP.",
+            })
+
+        raw_bytes = file_path.read_bytes()
+        if not raw_bytes:
+            return ApiResult({"success": False, "error": f"Cover photo file is empty: {file_path}"})
+        if len(raw_bytes) > 10 * 1024 * 1024:
+            return ApiResult({"success": False, "error": "Cover photo exceeds 10 MB limit."})
+
+        presign = self.get_cover_upload_url(
+            content_type=content_type,
+            size_bytes=len(raw_bytes),
+            filename=file_path.name,
+        )
+        if not presign.get("success") or not presign.get("url") or not presign.get("upload_id"):
+            return presign
+
+        target_url = str(presign["url"])
+        is_relative = target_url.startswith("/")
+        put_headers: Dict[str, str] = dict(presign.get("headers") or {})
+        put_headers.setdefault("Content-Type", content_type)
+        if is_relative:
+            target_url = f"{self.base_url}{target_url}"
+            if self._token:
+                put_headers["Authorization"] = f"Bearer {self._token}"
+            elif self._user_id:
+                put_headers["X-User-Id"] = self._user_id
+            if self._groups_token:
+                put_headers["X-Groups-Token"] = self._groups_token
+
+        try:
+            resp = self._client.request(
+                presign.get("method", "PUT"),
+                target_url,
+                content=raw_bytes,
+                headers=put_headers,
+            )
+        except httpx.HTTPError as exc:
+            return ApiResult({"success": False, "error": f"Cover photo upload failed: {exc}"})
+
+        if resp.status_code >= 400:
+            return ApiResult(
+                {"success": False, "error": f"Cover photo upload failed ({resp.status_code}): {resp.text}"},
+                status_code=resp.status_code,
+            )
+        return ApiResult({"success": True, "upload_id": presign["upload_id"]})
+
+    def set_cover_photo(
+        self,
+        source_id: str,
+        *,
+        upload_id: Optional[str] = None,
+        dataset_path: Optional[str] = None,
+        source_path: Optional[str] = None,
+        alt: Optional[str] = None,
+        caption: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
+        body: Dict[str, Any] = {}
+        if upload_id is not None:
+            body["upload_id"] = upload_id
+        if dataset_path is not None:
+            body["dataset_path"] = dataset_path
+        if source_path is not None:
+            body["source_path"] = source_path
+        if alt is not None:
+            body["alt"] = alt
+        if caption is not None:
+            body["caption"] = caption
+        return self._request("POST", f"/datasets/{sid}/cover", json_data=body)
+
+    def delete_cover_photo(self, source_id: str) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
+        return self._request("DELETE", f"/datasets/{sid}/cover")
+
+    def get_cover_candidates(self, source_id: str) -> Dict[str, Any]:
+        sid = _encode_source_id(source_id)
+        return self._request("GET", f"/datasets/{sid}/cover/candidates")
 
     def status(self, source_id: str, version: Optional[str] = None) -> Dict[str, Any]:
         sid = _encode_source_id(source_id)

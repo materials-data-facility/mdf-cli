@@ -27,7 +27,7 @@
 
    Publish
   check     Run every check `mdf publish --submit` runs, without uploading anything.
-  publish   Publish a dataset to MDF Connect.
+  publish   Preview a dataset or submit it for curation.
   status    Check a submission's status (default: your last publish).
   list      List your submitted datasets.
   import    Import a dataset from an external repository or a DataCite DOI.

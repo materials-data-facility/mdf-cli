@@ -1153,7 +1153,93 @@ class MDFAgent:
 
     def build_submission(self, test: bool = False, update: bool = False) -> Dict[str, Any]:
         root = self.root or Path.cwd()
-        return build_submission(self.manifest, root, test=test, update=update)
+        payload = build_submission(self.manifest, root, test=test, update=update)
+        cover_block = self._resolve_cover_photo_block(root)
+        if cover_block is not None:
+            payload["cover_photo"] = cover_block
+        return payload
+
+    def _resolve_cover_photo_block(self, root: Path) -> Optional[Dict[str, Any]]:
+        """Resolve ``manifest.cover_photo`` into a local upload or dataset-relative spec."""
+        from mdf.models.config import CoverPhotoConfig
+
+        raw = getattr(self.manifest, "cover_photo", None)
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            cfg = CoverPhotoConfig(path=raw)
+        elif isinstance(raw, CoverPhotoConfig):
+            cfg = raw
+        elif isinstance(raw, dict):
+            cfg = CoverPhotoConfig.model_validate(raw)
+        else:
+            return None
+
+        alt = (cfg.alt or "").strip() or None
+        caption = (cfg.caption or "").strip() or None
+
+        if cfg.dataset_path and cfg.dataset_path.strip():
+            block: Dict[str, Any] = {"dataset_path": cfg.dataset_path.strip()}
+            if alt:
+                block["alt"] = alt
+            if caption:
+                block["caption"] = caption
+            return block
+
+        raw_path = (cfg.path or "").strip()
+        if not raw_path:
+            return None
+
+        # Resolve local file: direct path, relative to manifest root, or relative
+        # to a local data_source directory (preserving dataset-relative provenance).
+        local_candidate: Optional[Path] = None
+        provenance_rel: Optional[str] = None
+
+        direct = Path(raw_path).expanduser()
+        if direct.is_file():
+            local_candidate = direct.resolve()
+        elif (root / raw_path).is_file():
+            local_candidate = (root / raw_path).resolve()
+
+        local_source_dirs: List[Path] = []
+        for ds in self.manifest.data_sources or []:
+            ds_path = ds.path if hasattr(ds, "path") else str(ds)
+            if "://" in ds_path:
+                continue
+            p = Path(ds_path).expanduser()
+            if not p.is_absolute():
+                p = (root / p).resolve()
+            else:
+                p = p.resolve()
+            if p.is_dir():
+                local_source_dirs.append(p)
+                if local_candidate is None and (p / raw_path).is_file():
+                    local_candidate = (p / raw_path).resolve()
+
+        if local_candidate is not None:
+            for ds_dir in local_source_dirs:
+                try:
+                    rel = local_candidate.relative_to(ds_dir)
+                    provenance_rel = rel.as_posix()
+                    break
+                except ValueError:
+                    continue
+            block = {"local_path": str(local_candidate)}
+            if provenance_rel:
+                block["source_path"] = provenance_rel
+            if alt:
+                block["alt"] = alt
+            if caption:
+                block["caption"] = caption
+            return block
+
+        # Not found locally — treat as a relative path inside a remote dataset.
+        block = {"dataset_path": raw_path}
+        if alt:
+            block["alt"] = alt
+        if caption:
+            block["caption"] = caption
+        return block
 
     def publish(
         self,
@@ -1256,6 +1342,23 @@ class MDFAgent:
                     + ". Re-run `mdf publish --submit`; never submit local filesystem paths."
                 )
 
+            # Upload local cover photo (if any) to S3 staging and swap local_path -> upload_id
+            cover_block = payload.get("cover_photo")
+            if isinstance(cover_block, dict) and cover_block.get("local_path"):
+                up = client.upload_cover_file(cover_block["local_path"])
+                if not up.get("success") or not up.get("upload_id"):
+                    raise RuntimeError(
+                        str(up.get("error") or up.get("detail") or "Cover photo upload failed")
+                    )
+                resolved_cover: Dict[str, Any] = {"upload_id": up["upload_id"]}
+                if cover_block.get("source_path"):
+                    resolved_cover["source_path"] = cover_block["source_path"]
+                if cover_block.get("alt"):
+                    resolved_cover["alt"] = cover_block["alt"]
+                if cover_block.get("caption"):
+                    resolved_cover["caption"] = cover_block["caption"]
+                payload["cover_photo"] = resolved_cover
+
             return client.submit(payload)
         finally:
             client.close()
@@ -1273,6 +1376,64 @@ class MDFAgent:
         if self.manifest.data_sources is None:
             self.manifest.data_sources = []
         self.manifest.data_sources.append(source)
+
+    def set_cover_photo(
+        self,
+        source_id: str,
+        *,
+        local_path: Optional[Union[str, Path]] = None,
+        dataset_path: Optional[str] = None,
+        alt: Optional[str] = None,
+        caption: Optional[str] = None,
+        token: Optional[str] = None,
+        service_instance: Optional[str] = None,
+        api_url: Optional[str] = None,
+        dev_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Set or replace a dataset's cover photo without creating a new version."""
+        client = BackendClient.authenticated(
+            base_url=api_url,
+            token=token,
+            service_instance=service_instance,
+            dev_user_id=dev_user_id,
+        )
+        try:
+            upload_id = None
+            if local_path is not None:
+                up = client.upload_cover_file(local_path)
+                if not up.get("success") or not up.get("upload_id"):
+                    return up
+                upload_id = up["upload_id"]
+            return client.set_cover_photo(
+                source_id,
+                upload_id=upload_id,
+                dataset_path=dataset_path,
+                alt=alt,
+                caption=caption,
+            )
+        finally:
+            client.close()
+
+    def remove_cover_photo(
+        self,
+        source_id: str,
+        *,
+        token: Optional[str] = None,
+        service_instance: Optional[str] = None,
+        api_url: Optional[str] = None,
+        dev_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Remove a dataset's cover photo without creating a new version."""
+        client = BackendClient.authenticated(
+            base_url=api_url,
+            token=token,
+            service_instance=service_instance,
+            dev_user_id=dev_user_id,
+        )
+        try:
+            return client.delete_cover_photo(source_id)
+        finally:
+            client.close()
 
     # Search, curation, and discovery helpers
 

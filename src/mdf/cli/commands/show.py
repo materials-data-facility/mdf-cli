@@ -13,6 +13,7 @@ from mdf.cli.app import PANEL_EXPLORE, app
 from mdf.cli.commands._shared import (
     _add_id_column,
     _add_title_column,
+    _command_hint,
     _one_line,
     _or_dash,
     _resolve_identifier_with_notice,
@@ -193,10 +194,10 @@ def _call_with_track_false(fn: Any, source_id: str) -> Any:
 
 @app.command(rich_help_panel=PANEL_EXPLORE)
 def show(
-    source_id: str = typer.Argument(..., help="Dataset source ID"),
+    source_id: str = typer.Argument(..., help="Dataset source ID or DOI"),
     cite: bool = typer.Option(False, "--cite", "-c", help="Include the APA citation"),
-    files: bool = typer.Option(False, "--files", help="Include the file list"),
-    sample: bool = typer.Option(False, "--sample", help="Include a sample of tabular data"),
+    files: bool = typer.Option(False, "--files", help="List files from the latest visible publication"),
+    sample: bool = typer.Option(False, "--sample", help="Sample the latest visible publication"),
     version: Optional[str] = typer.Option(None, "--version", "-v", help="Dataset version"),
     json_output: JsonOpt = False,
     service: ServiceOpt = None,
@@ -276,6 +277,18 @@ def show(
     license_label = normalize_license(c.get("license"))
     if license_label:
         table.add_row("License", escape(license_label))
+    cover = c.get("cover_photo")
+    if isinstance(cover, dict) and cover.get("status") == "ready":
+        parts = []
+        if cover.get("width") and cover.get("height"):
+            parts.append(f"{cover['width']}×{cover['height']}")
+        if cover.get("source_path"):
+            parts.append(f"from dataset: {cover['source_path']}")
+        elif cover.get("source_kind"):
+            parts.append(str(cover["source_kind"]))
+        if cover.get("caption"):
+            parts.append(str(cover["caption"]))
+        table.add_row("Cover photo", escape(" · ".join(parts) or "present"))
     table.add_row("Status", format_status_badge(c.get("status", "unknown")))
 
     ml = c.get("ml") or {}
@@ -291,11 +304,15 @@ def show(
     if stats:
         # The back end sends `file_types: []` when it does not know them: no
         # empty "Types:" label.
-        parts = [f"[label]Files:[/label] {theme.number(stats.get('data_sources_count', 0))} sources"]
-        file_types = [str(t) for t in stats.get("file_types") or [] if t]
+        parts = []
+        count = stats.get("data_sources_count")
+        if count:
+            parts.append(f"[label]Data sources:[/label] {theme.number(count)}")
+        file_types = [str(t) for t in stats.get("file_types") or [] if t and str(t).lower() != "unknown"]
         if file_types:
             parts.append(f"[label]Types:[/label] {escape(', '.join(file_types))}")
-        console.print(" [secondary]|[/secondary] ".join(parts))
+        if parts:
+            console.print(" [secondary]|[/secondary] ".join(parts))
 
     if citation_result and is_success(citation_result):
         apa = citation_result.get("apa", "")
@@ -303,15 +320,26 @@ def show(
             console.print()
             console.print(theme.panel(escape(str(apa)), title="Citation"))
 
+    if version and (files or sample):
+        console.print(
+            "[warn]File previews use the latest visible publication and may differ "
+            "from the requested version.[/warn]"
+        )
     if files_result is not None:
         render_files(files_result, source_id, sample=False)
     if sample_result is not None:
         render_sample(sample_result, source_id)
 
-    next_steps = [f"mdf cite {source_id}", f"mdf clone {source_id}"]
-    if not files:
-        next_steps.insert(0, f"mdf show {source_id} --files")
-    console.print(f"\n[hint]Next: {'  ·  '.join(next_steps)}[/hint]", soft_wrap=True)
+    console.print()
+    pinned = version or c.get("version")
+    version_args = ["--version", str(pinned)] if pinned else []
+    if api_url:
+        console.print("[hint]Keep your --api-url override when citing or planning a download.[/hint]")
+    else:
+        if not files and not version:
+            _command_hint("Files", "show", source_id, "--files", service=service)
+        _command_hint("Cite", "cite", source_id, *version_args, service=service)
+        _command_hint("Plan", "clone", source_id, "--plan", *version_args, service=service)
     site = site_url_for(resolved, api_url)
     if site:
         console.print(

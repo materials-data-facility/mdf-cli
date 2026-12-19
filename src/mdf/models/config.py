@@ -32,6 +32,17 @@ class DerivedFrom(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class CoverPhotoConfig(BaseModel):
+    """Dataset-level cover photo (local file to upload, or relative path inside dataset)."""
+
+    path: Optional[str] = None
+    dataset_path: Optional[str] = None
+    alt: Optional[str] = None
+    caption: Optional[str] = None
+
+    model_config = ConfigDict(extra="allow")
+
+
 class ManifestConfig(BaseModel):
     # Dataset identity. Unset until the first publish, which writes the
     # server-assigned id back to mdf.yaml; `mdf publish --update` then uses it
@@ -68,6 +79,7 @@ class ManifestConfig(BaseModel):
     acl: Optional[List[str]] = None
     tags: Optional[List[str]] = None
     domains: Optional[List[str]] = None
+    cover_photo: Optional[Union[str, CoverPhotoConfig]] = None
 
     external_doi: Optional[str] = None
     external_url: Optional[str] = None

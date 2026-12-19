@@ -40,10 +40,19 @@ def test_clone_plan_does_not_download_and_renders_table(flag: str, clone_plan):
     result = runner.invoke(app, ["clone", "dataset-1", flag])
     assert result.exit_code == 0
     assert "Clone plan" in result.stdout
+    assert "No download" in result.stdout
+    assert "Cloning" not in result.stdout
     assert "Direct file download" in result.stdout
     assert "3" in result.stdout
     assert "4.0 KB" in result.stdout
     assert "Auth needed?" in result.stdout
+
+
+def test_missing_profile_has_unknown_size_and_count(clone_plan):
+    clone_plan.update(file_count=None, total_bytes=None)
+    result = runner.invoke(app, ["clone", "dataset-1", "--plan"])
+    assert result.exit_code == 0
+    assert result.stdout.count("Unknown") == 2
 
 
 def test_clone_plan_json_uses_success_envelope(clone_plan):

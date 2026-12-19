@@ -208,6 +208,7 @@ mdf show my_dataset_v1              # Formatted dataset card
 mdf show my_dataset_v1 --cite       # Include citation
 mdf show my_dataset_v1 --files      # Include the file list (--sample: a data sample)
 mdf show my_dataset_v1 --json       # Raw JSON output
+mdf show my_dataset_v1 --version 1.0  # Pin the record and citation
 
 mdf clone my_dataset_v1 --plan          # What a download would do (reads the card only)
 mdf clone my_dataset_v1 --plan --files  # Also list every file (may need a login)
@@ -218,6 +219,7 @@ mdf status my_dataset_v1            # Status of specific dataset
 mdf status my_dataset_v1 --watch    # Poll until terminal state
 
 mdf search "perovskite"             # Keyword search
+mdf search "perovskite" --brief -n 5  # Scan IDs, years and titles without facets
 mdf search "perovskite" --json --brief  # IDs, titles, authors, DOIs
 mdf search "battery cathodes" --semantic  # Vector search over title + description embeddings
 

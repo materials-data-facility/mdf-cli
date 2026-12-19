@@ -611,3 +611,151 @@ def resubmit(
         ))
     else:
         require_success(result, error_prefix="Resubmit failed")
+
+
+@app.command("cover")
+def cover_photo(
+    source_id: str = typer.Argument(..., help="Dataset source ID or DOI"),
+    image: Optional[str] = typer.Argument(
+        None,
+        help="Local image file to upload, or relative path inside the dataset (with --from-dataset)",
+    ),
+    from_dataset: bool = typer.Option(
+        False,
+        "--from-dataset",
+        help="Treat IMAGE as a relative path inside the dataset's files rather than a local file",
+    ),
+    alt: Optional[str] = typer.Option(None, "--alt", help="Accessible alt text for the cover photo"),
+    caption: Optional[str] = typer.Option(None, "--caption", help="Caption or credit for the cover photo"),
+    remove: bool = typer.Option(False, "--remove", help="Remove the dataset's cover photo"),
+    candidates: bool = typer.Option(
+        False, "--candidates", help="List image files detected in the dataset profile"
+    ),
+    yes: bool = typer.Option(False, "--yes", help="Skip confirmation prompt when removing"),
+    json_output: JsonOpt = False,
+    service: ServiceOpt = None,
+    api_url: ApiUrlOpt = None,
+    token: TokenOpt = None,
+    dev_user: DevUserOpt = None,
+):
+    """Manage a dataset's cover photo without creating a new dataset version.
+
+    Examples:
+        mdf dataset cover my_dataset ./hero.png --alt "SEM micrograph"
+        mdf dataset cover my_dataset figures/sem.png --from-dataset
+        mdf dataset cover my_dataset --alt "Updated alt text"
+        mdf dataset cover my_dataset --candidates
+        mdf dataset cover my_dataset --remove --yes
+    """
+    resolved = resolve_service(service)
+
+    if candidates:
+        with open_client(public=False, api_url=api_url, token=token, service=resolved, dev_user=dev_user, json_mode=json_output) as client:
+            source_id = _resolve_identifier_with_notice(client, source_id, json_mode=json_output)
+            with api_spinner("Listing dataset image candidates..."):
+                result = client.get_cover_candidates(source_id)
+        if json_output:
+            emit_json_result(result)
+            return
+        if not is_success(result):
+            require_success(result, error_prefix="Could not list cover candidates")
+        items = result.get("candidates") or []
+        if not items:
+            console.print(theme.empty_panel("No image files found in dataset profile.", title="no candidates"))
+            return
+        table = theme.table()
+        table.add_column("Path", max_width=64, overflow="fold")
+        table.add_column("Size", style="value", no_wrap=True, justify="right")
+        table.add_column("Format", style="secondary", no_wrap=True)
+        for item in items:
+            raw_size = item.get("size_bytes")
+            size_str = _human_size(raw_size) if isinstance(raw_size, (int, float)) and raw_size >= 0 else "—"
+            table.add_row(escape(str(item.get("path", ""))), size_str, escape(str(item.get("format", "—"))))
+        console.print(table)
+        return
+
+    if remove:
+        _confirm_or_abort(
+            f"Remove cover photo from {source_id}? (Does not create a new dataset version.)",
+            yes=yes,
+            json_mode=json_output,
+        )
+        with open_client(public=False, api_url=api_url, token=token, service=resolved, dev_user=dev_user, json_mode=json_output) as client:
+            source_id = _resolve_identifier_with_notice(client, source_id, json_mode=json_output)
+            with api_spinner("Removing cover photo..."):
+                result = client.delete_cover_photo(source_id)
+        if json_output:
+            emit_json_result(result)
+            return
+        if not is_success(result):
+            require_success(result, error_prefix="Remove cover photo failed")
+        console.print(theme.mark("ok", f"Cover photo removed from {escape(source_id)} (no new version created).", style="ok"))
+        return
+
+    if image is None and alt is None and caption is None:
+        message = "Provide a local image file, --from-dataset PATH, --alt/--caption, --candidates, or --remove"
+        if json_output:
+            json_fail(kind="validation", message=message)
+        console.print(theme.error_panel(escape(message), title="Nothing to update"))
+        raise typer.Exit(code=EXIT_USAGE)
+
+    with open_client(public=False, api_url=api_url, token=token, service=resolved, dev_user=dev_user, json_mode=json_output) as client:
+        source_id = _resolve_identifier_with_notice(client, source_id, json_mode=json_output)
+        upload_id: Optional[str] = None
+        dataset_path: Optional[str] = None
+
+        if image is not None:
+            if from_dataset:
+                dataset_path = image
+            else:
+                local_path = Path(image).expanduser()
+                if local_path.is_file():
+                    with api_spinner("Uploading cover photo..."):
+                        up = client.upload_cover_file(local_path)
+                    if not is_success(up):
+                        if json_output:
+                            emit_json_result(up)
+                            return
+                        require_success(up, error_prefix="Cover photo upload failed")
+                    upload_id = up.get("upload_id")
+                else:
+                    msg = f"Local file not found: {image}"
+                    hint = "pass --from-dataset if this is a path inside the dataset"
+                    if json_output:
+                        json_fail(kind="validation", message=msg, hint=hint)
+                    console.print(theme.error_panel(escape(msg), title="File not found", hint=hint))
+                    raise typer.Exit(code=EXIT_USAGE)
+
+        with api_spinner("Saving cover photo..."):
+            result = client.set_cover_photo(
+                source_id,
+                upload_id=upload_id,
+                dataset_path=dataset_path,
+                alt=alt,
+                caption=caption,
+            )
+
+    if json_output:
+        emit_json_result(result)
+        return
+    if not is_success(result):
+        require_success(result, error_prefix="Cover photo update failed")
+
+    cov = result.get("cover_photo") or {}
+    detail = theme.detail_table(label_width=12)
+    detail.add_row("Dataset", theme.ident(source_id))
+    if cov.get("source_kind"):
+        src = cov["source_kind"]
+        if cov.get("source_path"):
+            src = f"{src} ({cov['source_path']})"
+        detail.add_row("Source", escape(str(src)))
+    if cov.get("width") and cov.get("height"):
+        detail.add_row("Dimensions", f"{cov['width']}×{cov['height']}")
+    if cov.get("alt"):
+        detail.add_row("Alt text", escape(str(cov["alt"])))
+    if cov.get("caption"):
+        detail.add_row("Caption", escape(str(cov["caption"])))
+    console.print()
+    console.print(theme.success_panel(
+        detail, title="Cover photo updated", subtitle="no new dataset version created"
+    ))

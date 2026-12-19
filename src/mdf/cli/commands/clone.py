@@ -54,11 +54,9 @@ def _render_clone_plan(plan: Dict[str, Any]) -> None:
     detail.add_row("Destination", escape(str(plan.get("output_path"))))
     detail.add_row("Method", escape(_clone_method_label(plan.get("selected_method", ""))))
     file_count = plan.get("file_count", plan.get("files_count"))
-    if file_count is not None:
-        detail.add_row("Files", theme.number(file_count))
+    detail.add_row("Files", theme.number(file_count) if file_count is not None else "Unknown")
     total_size = plan.get("total_bytes") or plan.get("archive_size")
-    if total_size is not None:
-        detail.add_row("Total size", theme.number(_human_size(total_size)))
+    detail.add_row("Total size", theme.number(_human_size(total_size)) if total_size is not None else "Unknown")
     if plan.get("version"):
         detail.add_row("Version", escape(str(plan["version"])))
     auth_needed = plan.get("auth_needed", plan.get("auth_required"))
@@ -262,7 +260,8 @@ def clone(
     else:
         if not plan.get("success"):
             _render_clone_result(plan)
-        headline = f"\n[bold]Cloning[/bold] {theme.ident(plan.get('resolved_source_id', source_id))}"
+        action = "Preview only · No download" if plan_only else "Cloning"
+        headline = f"\n[bold]{action}[/bold]  {theme.ident(plan.get('resolved_source_id', source_id))}"
         if version:
             headline += f" [secondary]v{escape(str(version))}[/secondary]"
         console.print(headline)

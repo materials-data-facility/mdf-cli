@@ -105,7 +105,7 @@ def test_show_skips_unknown_file_types(recorded_staging, monkeypatch):
     monkeypatch.setattr(recorded_staging, "get_card", lambda *a, **k: ApiResult(card, status_code=200))
     result = runner.invoke(app, ["show", IDS[0]])
     assert result.exit_code == 0, result.output
-    assert "Files: 1 sources" in result.stdout
+    assert "Data sources: 1" in result.stdout
     assert "Types:" not in result.stdout
 
 

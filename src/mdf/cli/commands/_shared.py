@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import shlex
 import time
 from typing import Any, Dict, List, Optional
 
@@ -37,6 +38,20 @@ from mdf.core.exceptions import AuthRequired
 _PREFLIGHT_STATES = {"blocking": "err", "warning": "active"}
 
 
+def _command_hint(label: str, command: str, *args: str, service: Optional[str] = None) -> None:
+    """Print one copyable POSIX command, without Rich interpreting its arguments."""
+    words = ["mdf", command, *args]
+    if service:
+        words.extend(["--service", service])
+    if not all(word.isprintable() for word in words):
+        return
+    if command != "search" and args and args[0].startswith("-"):
+        return
+    line = Text(f"{label:<12}", style="label")
+    line.append(shlex.join(words), style="id")
+    console.print(line, soft_wrap=True)
+
+
 
 def _render_preflight(preflight: Dict[str, Any], title: str = "Preflight") -> None:
     """Render preflight as a pre-launch checklist: derived checks, then issues."""
@@ -47,7 +62,6 @@ def _render_preflight(preflight: Dict[str, Any], title: str = "Preflight") -> No
     blocking = [issue for issue in issues if issue.get("severity") == "blocking"]
     files = int(summary.get("files") or 0)
     total_bytes = int(summary.get("bytes") or 0)
-    source_count = int(summary.get("count") or len(sources))
     service = preflight.get("service") or "unknown"
     target = preflight.get("target_url") or "default service URL"
 
@@ -56,12 +70,18 @@ def _render_preflight(preflight: Dict[str, Any], title: str = "Preflight") -> No
     console.print()
 
     checks = theme.checklist_table()
+    if files:
+        file_summary = f"{files:,} file{'s' if files != 1 else ''} · {_human_size(total_bytes)}"
+    elif sources and all(s.get("kind") == "remote" for s in sources):
+        file_summary = "remote sources only"
+    else:
+        file_summary = "no local files selected"
     theme.add_check(
         checks,
         "err" if blocking else "ok",
         "Manifest checks",
         detail=(
-            f"{len(blocking)} blocking issue(s)"
+            f"{len(blocking)} blocking issue{'s' if len(blocking) != 1 else ''}"
             if blocking
             else "metadata and paths look publishable"
         ),
@@ -69,18 +89,14 @@ def _render_preflight(preflight: Dict[str, Any], title: str = "Preflight") -> No
     theme.add_check(
         checks,
         "ok" if files else "idle",
-        "Data staged",
-        detail=(
-            f"{source_count} source(s) · {files} file(s) · {_human_size(total_bytes)}"
-            if files
-            else "no files resolved yet"
-        ),
+        "Local files",
+        detail=file_summary,
     )
     theme.add_check(
         checks,
-        "ok",
+        "active",
         "Destination",
-        detail=f"{escape(str(service))} · {escape(str(target))}",
+        detail=escape(str(service)),
     )
     visibility = preflight.get("visibility")
     if isinstance(visibility, dict):
@@ -94,6 +110,7 @@ def _render_preflight(preflight: Dict[str, Any], title: str = "Preflight") -> No
             detail=escape(str(vis_label)),
         )
     console.print(checks)
+    console.print(f"[label]API[/label]  {escape(str(target))}", soft_wrap=True)
 
     if sources:
         console.print()
