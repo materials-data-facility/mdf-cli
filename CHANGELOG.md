@@ -18,6 +18,10 @@
   under `files`, and `--sample` is reported separately under `sample`; both flags can be combined.
 - `mdf status --watch --json` writes one JSON envelope per poll.
 
+### Dependencies
+- `nameparser` is capped below 3.0, which removed the `HumanName` class `mdf.models.datacite` imports.
+- `typer` is capped below 0.29, which changed the `--help` layout and cut off long option text.
+
 ### Security
 - Clone, import and Globus listings reject path traversal, absolute and drive-letter paths, and
   symlinks escaping the output folder; zip downloads are capped in member count and size and
