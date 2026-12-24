@@ -251,7 +251,7 @@ def _read_key_files(
                 problem = f"{explore.AUTHOR_METADATA}: {exc}"
                 continue
             looked_at.append(explore.AUTHOR_METADATA)
-            sources.extend(Source("author form", " ; ".join(values)) for field, values in form.items() if field != "associated_doi")
+            sources.extend(Source("author form", " ; ".join(values), "notes") for field, values in form.items() if field != "associated_doi")
             break
         else:
             not_seen.append(problem)
@@ -263,7 +263,7 @@ def _read_key_files(
                 problem = f"{name}: {exc}"
                 continue
             looked_at.append(path)
-            sources.append(Source(path, explore.EMAIL.sub("", text)))
+            sources.append(Source(path, explore.EMAIL.sub("", text), "notes"))
             break
         else:
             not_seen.append(problem)

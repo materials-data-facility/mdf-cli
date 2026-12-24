@@ -76,21 +76,24 @@ Run on all 973 production datasets, 939 folders listed. The 40 test searches wer
 | CALPHAD | 6 | 45 | 39 | 21 |
 | density functional theory | 91 | 149 | 93 | 9 |
 | XRD | 9 | 40 | 31 | 11 |
-| VASP | 20 | 38 | 18 | 17 |
+| VASP | 20 | 37 | 17 | 16 |
 | molybdenum disulfide | 12 | 24 | 18 | 2 |
 | bandgap | 3 | 21 | 18 | 1 |
 | LAMMPS | 7 | 15 | 8 | 7 |
 | superconductor | 0 | 6 | 6 | 1 |
 
-- 278 datasets are newly found by at least one of the 40 searches. Most of the gain is **synonyms**, not files.
-- **Fact accuracy: 80%** (95% interval 73 to 87). An independent reviewer graded 120 random new facts: 96 right, 20 wrong,
-  4 unclear. By source: author form 23 of 24 right, file names 43 of 53, README and similar files 30 of 43. This replaces the
-  first estimate (3 wrong in 106), made by the agent that wrote the rules. Not accurate enough to show or filter on yet.
+- 277 datasets are newly found by at least one of the 40 searches. Most of the gain is **synonyms**, not files.
+- **Fact accuracy: about 89%** (95% interval 83 to 95), up from 84% (77 to 90) with the first rules. Measured on 113
+  datasets that were set aside before the rules changed, one random new fact each, old and new facts mixed together.
+  A fact counts as right only when both of two independent reviewers said so; they agreed on 197 of 206. By source:
+  author form 20 of 20, file names 51 of 56, README and similar files 30 of 37. An earlier sample gave 80% for the
+  first rules. A few more error types that this check exposed were fixed afterwards and are not in the 89%.
+- Still wrong most often: part of a formula read alone (`CdZn` in `CdZn-S-Se`), and words a README mentions in passing.
+  Good enough to help search. Before showing facts on a page or filtering by them, show the quoted evidence with each.
 - **Search, tested offline and graded blind:** relevant datasets in the top 10 rose from 6.78 to 7.72 per search on the 40
   searches above, and from 2.16 to 2.60 on 25 searches written without seeing the rules (95% interval of that gain: 0.0 to
   0.96). Of all 65, 26 improved, 37 stayed the same and 2 got worse. Most of the gain comes from synonyms, not files.
-- Common errors to fix first: tools or methods a README only mentions, elements read from ordinary words, web addresses and
-  sample labels, space groups read as formulas, and calculation inputs filed as properties.
+  Stricter rules did not change these totals.
 - **`globus_metadata.json` does add something:** in 61 of the 112 readable files, the form is the only source of at
   least one fact (257 in all), mostly elements, facilities and compounds.
 - **Five folders hold other people's uploads.** The reader ignores their files and says so; see "Folders to look at by hand".

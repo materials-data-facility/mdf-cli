@@ -35,6 +35,8 @@ class Mention(NamedTuple):
     text: str
     elements: List[str]
     formula: Optional[str] = None
+    #: False for ``HfO_X``: the elements are right, but it is not the compound HfO.
+    exact: bool = True
 
 
 _AMBIGUOUS = {"Lead", "Tin", "Gold", "Silver", "Mercury", "Iron"}
@@ -78,10 +80,27 @@ _SUBSCRIPTS = str.maketrans("₀₁₂₃₄₅₆₇₈₉₊₋‐‑–—", 
 _NOT_ABOUT_THE_DATA = re.compile(
     r"\bCC[- ]BY(?:-[A-Z]{2})*\b|\bBY-(?:NC|SA|ND)(?:-[A-Z]{2})*\b|\bDE-[A-Z]{2}[\w-]*\d{2,}\w*|\bH\d{1,2}N\d{1,2}\b"
     r"|\b[A-Z]\. ?[A-Z][a-z](?=,|;|\.| and\b)"  # "Felix P. Lu, M. D. Ediger"
-    r"|(?<=[a-z] )(?<![a-z]{6} )(?:Li|Lu|Ni|Ta|Mo|Ba)(?=, [A-Z][A-Za-z]+ [A-Z])"  # "Ye Li, MIT Libraries"
+    r"|(?<=[a-z] )(?<![a-z]{6} )(?:Li|Lu|Ni|Ta|Mo|Ba)(?=,\s+[A-Z][A-Za-z]+ [A-Z])"  # "Ye Li, MIT Libraries"
     r"|\b(?:Fig(?:ure)?s?|Tables?|Tbl)\.? ?S\d+(?:-S\d+)?"
     r"|\b(?:KL|[Ss]imulated)[- ]anneal\w*"
     r"|\b(?:Journal|J\.) of(?: (?:the |and |of )?[A-Z][a-z]+)+"
+    r"|(?:https?://|www\.)[^\s<>)\]]+"
+    r"|\b[A-Z]{2} \d{5}(?:-\d{4})?\b|(?<=\d )SP\d\b|\bSC\d{2}\b"  # "Boulder CO 80305", "Version 4.2 SP1", "our SC21 submission"
+    r"|(?<=[a-z] )(?:Li|Lu|Ni|Ta|Mo|Ba)(?=[\s\d,*]*\d{4}-\d{4}-\d{4})"  # "Zhi Li 4 0000-0002-…", an ORCID
+    r"|\b[A-Z][A-Za-z0-9]*[a-z0-9]-type\b"  # "CaAl2Si2-type structure" is another compound's structure
+    r"|(?<=[a-z0-9O])[PRIFC]-(?:[1346]\d?)[mncabd1]{1,3}(?![A-Za-z0-9])"  # "Ti6OP-31c": a space group
+)
+
+_GAS = r"(?:N2|Ar|He|nitrogen|argon|helium)"
+#: What the work was done with or in, not what it is about.
+_TOOLS = re.compile(  # A space here matches any white space: READMEs wrap their lines.
+    (r"\bsoldering irons?\b|\b(?i:liquid) " + _GAS + r"\b"
+    r"|\b" + _GAS + r"[ -](?:gas|purged?|filled|flow|atmosphere|environment|glove ?box|ambient|blanket|stream|sputter\w*)\b"
+    r"|\b(?:under|in) (?:(?:an?|the|flowing|dry|pure|inert) )*" + _GAS + r"(?=\s*(?:[.,;)]|$|(?:at|for|during)\b))"
+    r"|\b(?:CO2|He-?Ne|Nd:?-?YAG|Ti:? ?-?sapphire|ArF|KrF|argon(?:[ -]ion)?) lasers?\b"
+    r"|\b(?:Cu|Mo|Al|Ag|Co|Cr|Mg)[ -]?K[ -]?(?:α|alpha)\w*"
+    r"|\bcalibrat\w+(?: \w+){0,3} (?:from|using|with|against) [A-Z]\w+|\b(?:CeO2|LaB6) (?:calibra\w+|standard)").replace(" ", r"\s"),
+    re.I,
 )
 
 
@@ -95,7 +114,12 @@ def plain(text: str) -> str:
 
 def masked(text: str) -> str:
     """``text`` with the lookalikes blanked, every other character where it was, so quotes can use the original."""
-    return _NOT_ABOUT_THE_DATA.sub(lambda match: " " * len(match.group(0)), text)
+    text = _TOOLS.sub(blank, _NOT_ABOUT_THE_DATA.sub(blank, text))
+    return re.sub(r"\bHF\b", blank, text) if "hartree" in text.lower() else text
+
+
+def blank(match: "re.Match[str]") -> str:
+    return " " * len(match.group(0))
 
 
 def formula_elements(word: str) -> Optional[List[str]]:
@@ -131,6 +155,8 @@ def _reads_as_formula(word: str, elements: List[str]) -> bool:
         return False
     has_digit = any(ch.isdigit() for ch in word)
     has_lower = bool(re.search(r"[a-wδ]", word))
+    if re.fullmatch(r"[A-Z]{3,}[A-Z][a-z]", word):
+        return False  # "PVPLi": a polymer's initials and its salt
     if len(elements) == 1:
         if word in _ALONE or re.fullmatch(r"[HNO]2|O3|Cl2|C60|C70|S8", word):
             return True
@@ -140,6 +166,23 @@ def _reads_as_formula(word: str, elements: List[str]) -> bool:
             return True
         return has_digit and bool(re.fullmatch(r"[A-Z]\d{0,2}[A-Z]\d{0,2}|C\d{0,3}H\d{1,3}[NOFS]?\d{0,2}", word))
     return True
+
+
+#: "Cu07" lost its decimal point, "VN01" is a sample label, "Fe0" is no iron: the numbers are not a composition.
+_ZERO = re.compile(r"(?<=[A-Za-z])0(?!\.)")
+
+
+def _compound(text: str, elements: List[str], exact: bool = True) -> List[Mention]:
+    """A formula of several elements as a mention, trusting only as much of it as its numbers allow."""
+    symbols = re.findall(r"[A-Z][a-z]?", text)
+    if not re.search(r"\d|-", text) and len(symbols) > len(set(symbols)) and not {"C", "H", "O"} & set(symbols):
+        return [Mention(text, elements)]  # "RuPtCoPt": a stack of layers
+    if not _ZERO.search(text):
+        return [Mention(text, elements, text if len(elements) > 1 else None, exact)]
+    if not re.search(r"[a-z]", text):
+        return []
+    at_end = re.search(r"[A-Za-z]0\d*$", text)  # "KNb03" is KNbO3 mistyped: the system would lack oxygen
+    return [Mention(text, elements, None if at_end or len(elements) < 2 else text, False)]
 
 
 def mentions(text: str) -> List[Mention]:
@@ -167,10 +210,12 @@ def _word(word: str) -> List[Mention]:
         whole = whole.strip("()")
     direct = formula_elements(whole)
     if direct and _reads_as_formula(whole, direct):
-        return [Mention(whole, direct, whole if len(direct) > 1 else None)]
+        return _compound(whole, direct)
     pieces = [p for p in re.split(r"[-,_]" if re.search(r"_[^_]*_", whole) else r"[-,]", whole) if p]
     if len(pieces) < 2:
         return []
+    if len(pieces) == 2 and re.fullmatch(r"[OPT][1-3]", pieces[0]) and len(formula_elements(pieces[1]) or ()) > 1:
+        return _word(pieces[1])  # "O3-NaxCrO2": a stacking label
     bare = [re.sub(r"^\d+(?:\.\d+)?", "", piece) for piece in pieces]
     parsed = []
     for piece in bare:
@@ -181,11 +226,13 @@ def _word(word: str) -> List[Mention]:
     system = all(parsed) and not label and any(len(p) > 1 and p not in _NOT for p in bare)
     if system:
         elements = list(dict.fromkeys(symbol for part in parsed for symbol in part))
-        return [Mention(whole, elements, whole if len(elements) > 1 else None)]
+        return _compound(whole, elements)
+    variable = "_" in whole and len(pieces) > 2  # "EDM_Ta_tot": a lone symbol in a variable name is not an element
     return [
-        Mention(piece, part, piece if len(part) > 1 else None)
+        mention
         for piece, part in zip(bare, parsed)
-        if part and _reads_as_formula(piece, part)
+        if part and _reads_as_formula(piece, part) and not (variable and len(part) == 1)
+        for mention in _compound(piece, part)
     ]
 
 
@@ -196,13 +243,16 @@ def name_mentions(name: str) -> List[Mention]:
     two-letter symbol (``AlCoCrNi``, ``CuBr``), or as an element's full name.
     """
     found = []
-    stem = re.sub(r"\.[A-Za-z][A-Za-z0-9]{0,6}$", "", masked(plain(name)))
-    for piece in re.split(r"[\s_()\[\],+-]+|\.(?!\d)", stem):
+    # "Ti3O_18" is Ti3O, number 18; "MoS_2" is MoS2.
+    name = re.sub(r"(?<![A-Za-z0-9])((?:[A-Z][a-z]?\d*)*[A-Z][a-z]?\d+(?:[A-Z][a-z]?)*)_(?=\d)", r"\1 ", name)
+    stem = re.sub(r"\.[A-Za-z][A-Za-z0-9]{0,6}$", "", masked(plain(name.rstrip("/"))))
+    pieces = re.split(r"[\s_()\[\],+-]+|\.(?!\d)", stem)
+    for piece, following in zip(pieces, pieces[1:] + [""]):
         elements = formula_elements(piece)
         if elements and len(elements) > 1 and _reads_as_formula(piece, elements):
             symbols = re.findall(r"[A-Z][a-z]?", piece)
             if any(len(symbol) == 2 for symbol in symbols):
-                found.append(Mention(piece, elements, piece))
+                found.extend(_compound(piece, elements, exact=following not in ("X", "x")))
         elif piece.lower() in _SYMBOL_BY_NAME and piece.capitalize() not in _AMBIGUOUS:
             found.append(Mention(piece, [_SYMBOL_BY_NAME[piece.lower()]]))
     return found

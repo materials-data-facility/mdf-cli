@@ -19,7 +19,11 @@ from mdf.science import formulas
 
 
 class Source(NamedTuple):
-    """One piece of text to read. ``kind`` is ``text`` or ``names`` (file and folder names)."""
+    """One piece of text to read.
+
+    ``kind`` is ``text`` (the public record), ``notes`` (READMEs and forms, which
+    also describe tools, formats and examples) or ``names`` (file and folder names).
+    """
 
     where: str
     text: str
@@ -46,6 +50,8 @@ class _Term(NamedTuple):
     pattern: Pattern[str]
     #: Alias -> what else the record must mention for that alias to count.
     needs: Dict[str, Pattern[str]]
+    #: Alias -> a longer phrase in which it means something else: "glass" in "glass test tube".
+    not_in: Dict[str, Pattern[str]]
 
 
 @lru_cache(maxsize=1)
@@ -71,15 +77,21 @@ def _compile(aliases: Iterable[str]) -> Pattern[str]:
 def _terms() -> Tuple[_Term, ...]:
     words = vocabulary()
     needs = {alias: re.compile(rule, re.I) for alias, rule in words["only_with"].items()}
+    not_in = {alias: re.compile(rule.replace(" ", r"\s+"), re.I) for alias, rule in words["not_in"].items()}
     terms = []
+
+    def term(field: str, value: str, names: List[str]) -> _Term:
+        rules = ({alias: table[alias] for alias in names if alias in table} for table in (needs, not_in))
+        return _Term(field, value, _compile(names), *rules)
+
     for field, entries in words["fields"].items():
         for value, entry in entries.items():
             names = [value, *entry["synonyms"], *entry.get("narrower", ())]
             if " " in value or "-" in value:
                 names.append(value.lower())
-            terms.append(_Term(field, value, _compile(names), {a: needs[a] for a in names if a in needs}))
+            terms.append(term(field, value, names))
     for value, entry in words["alloys"].items():
-        terms.append(_Term("materials", value, _compile([value, *entry["aliases"]]), {}))
+        terms.append(term("materials", value, [value, *entry["aliases"]]))
     return tuple(terms)
 
 
@@ -146,16 +158,55 @@ _ORDER = {
 _FUNDING = re.compile(r"fund(?:ed|ing)|support(?:ed)? (?:by|from)|contract|LDRD|multimission|multi-mission|managed and operated|sponsor", re.I)
 
 
-def _match_terms(text: str, context: str):
+#: "'.dm3' files can also be opened by ImageJ" does not mean the work used ImageJ.
+_COULD_USE = re.compile(
+    r"(?:can|could|may) (?:\w+ )?be (?:\w+ )?(?:opened|read|viewed|loaded|imported|performed|reconstructed|processed|analy[sz]ed|visuali[sz]ed)"
+    r"|such as|which is used by", re.I
+)
+_NEGATED = re.compile(r"\b(?:without|w/o|wo|non)[\s_-]+$", re.I)
+#: In READMEs and forms: examples in brackets, numbered references, and the lab's consumables.
+_ASIDES = re.compile(
+    r"\((?:e\.g\.|for example|for instance)[^()]*\)|\be\.g\.,?[^.;)\n]*|^[ \t]*\[\d{1,3}\] [^\n]*"
+    r"|\b(?:silver|gold|carbon|copper|nickel|platinum|alumini?um|Ag|Au|Cu|Pt|Al|Ni)[\s-]"
+    r"(?:coated|epoxy|paste|paint|wires?|tapes?|(?:TEM )?grids?|stubs?|pans?|crucibles?|holders?)\b",
+    re.I | re.M,
+)
+
+
+def _means_something_else(term: _Term, match: "re.Match[str]", text: str, context: str) -> bool:
+    word = match.group(0)
+    names = (word, word.rstrip("s"), word.lower(), word.lower().rstrip("s"))
+    start, end = match.span()
+    if _NEGATED.search(text[max(0, start - 12):start]):
+        return True
+    if term.field == "facilities" and _FUNDING.search(text[max(0, start - 160):end + 80]):
+        return True
+    needed = next((term.needs[name] for name in names if name in term.needs), None)
+    if needed and not needed.search(context.replace(word, " ")):
+        return True
+    phrase = next((term.not_in[name] for name in names if name in term.not_in), None)
+    left = max(0, start - 80)
+    return bool(phrase) and any(
+        left + other.start() <= start and end <= left + other.end() for other in phrase.finditer(text[left:end + 80])
+    )
+
+
+def _only_could_use(match: "re.Match[str]", text: str) -> bool:
+    sentence = re.split(r"[.;]\s", text[max(0, match.start() - 120):match.start()])[-1]
+    return bool(_COULD_USE.search(sentence))
+
+
+def _match_terms(text: str, context: str, notes: bool = False):
     for term in _terms():
         for match in term.pattern.finditer(text):
-            if term.field == "facilities" and _FUNDING.search(text[max(0, match.start() - 160):match.end() + 80]):
+            if _means_something_else(term, match, text, context):
                 continue
-            word = match.group(0)
-            rule = next((term.needs[w] for w in (word, word.rstrip("s"), word.lower().rstrip("s")) if w in term.needs), None)
-            if rule is None or rule.search(context.replace(word, " ")):
-                yield term, match
-                break
+            if notes and term.field == "software" and _only_could_use(match, text):
+                continue
+            if notes and term.field == "data_types":
+                continue  # a README names the pseudopotentials it used; only the files show they are here
+            yield term, match
+            break
 
 
 def _alloy_elements(value: str) -> List[str]:
@@ -164,8 +215,10 @@ def _alloy_elements(value: str) -> List[str]:
 
 def _read_text(source: Source, context: str, add: Any) -> None:
     text, where = source.text, source.where
-    readable = formulas.masked(text)
-    for term, match in _match_terms(readable, context):
+    readable, notes = formulas.masked(text), source.kind == "notes"
+    if notes:
+        readable = _ASIDES.sub(formulas.blank, readable)
+    for term, match in _match_terms(readable, context, notes):
         quote = _evidence(text, match.start(), match.end())
         add(term.field, term.value, "stated", quote, where, match.group(0))
         for symbol in _alloy_elements(term.value) if term.field == "materials" else ():
@@ -177,18 +230,19 @@ def _read_text(source: Source, context: str, add: Any) -> None:
         if match:
             remaining = pattern.sub(lambda m: "#" * len(m.group(0)), remaining)
             _add_compound(formula, "stated", _evidence(text, match.start(), match.end()), where, add)
-    for mention in formulas.mentions(text):
-        at = readable.find(mention.text)
-        quote = _evidence(text, at, at + len(mention.text)) if at >= 0 else mention.text
+    for mention in formulas.mentions(readable):
+        at = re.search(r"(?<![A-Za-z0-9])" + re.escape(mention.text) + r"(?![A-Za-z0-9])", readable)
+        quote = _evidence(text, *at.span()) if at else mention.text
         for symbol in mention.elements:
             add("elements", symbol, "stated", quote, where)
         if mention.formula:
-            _add_compound(mention.formula, "stated", quote, where, add)
+            _add_compound(mention.formula, "stated", quote, where, add, mention.exact)
 
 
-def _add_compound(formula: str, basis: str, evidence: str, where: str, add: Any) -> None:
+def _add_compound(formula: str, basis: str, evidence: str, where: str, add: Any, exact: bool = True) -> None:
     formula = formulas.canonical(formula)
-    add("materials", formula, basis, evidence, where)
+    if exact:
+        add("materials", formula, basis, evidence, where)
     for symbol in formulas.formula_elements(formula) or ():
         add("elements", symbol, basis, evidence, where)
     system = formulas.chemical_system(formula)
@@ -201,11 +255,16 @@ def _add_compound(formula: str, basis: str, evidence: str, where: str, add: Any)
 
 def _read_names(source: Source, context: str, add: Any) -> None:
     files = vocabulary()["files"]
-    for name in source.text.splitlines():
+    # "geom_train.pt" is the training data, not a trained model.
+    data_split = re.compile(r"(?:^|[\W_])(?:train|test|val|valid|validation|data|dataset)\.pth?$")
+    names = source.text.splitlines()
+    # "HfO_X" beside "HfO energies": the second is the same variable composition, not the compound HfO.
+    variable = {m.formula for name in names for m in formulas.name_mentions(name) if not m.exact}
+    for name in names:
         lower = name.lower().rstrip("/")
         extension = re.search(r"\.[a-z0-9]+$", lower)
         hint = files["names"].get(lower) or (extension and files["extensions"].get(extension.group(0)))
-        if hint:
+        if hint and not data_split.search(lower):
             add(hint[0], hint[1], "inferred", name, source.where)
         for term, match in _match_terms(_spaced(formulas.masked(formulas.plain(name))), context):
             add(term.field, term.value, "inferred", name, source.where, match.group(0))
@@ -213,7 +272,7 @@ def _read_names(source: Source, context: str, add: Any) -> None:
                 add("elements", symbol, "inferred", name, source.where)
         for mention in formulas.name_mentions(name):
             if mention.formula:
-                _add_compound(mention.formula, "inferred", name, source.where, add)
+                _add_compound(mention.formula, "inferred", name, source.where, add, mention.formula not in variable)
             for symbol in mention.elements:
                 add("elements", symbol, "inferred", name, source.where)
 
