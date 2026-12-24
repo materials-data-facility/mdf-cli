@@ -5,7 +5,7 @@ live in :mod:`mdf.cli.commands` and register themselves on import. This module
 assembles the tree:
 
     Get started   login · logout · whoami · init [PATH] · doctor
-    Find & reuse  search · show · ls · read · cite · clone · related · versions
+    Find & reuse  search · show · ls · read · context · cite · clone · related · versions
     Publish       check · publish · status · list · import
     Manage        dataset edit|withdraw|resubmit|diff|open
     More          admin · config · manifest · skill · mcp
@@ -50,7 +50,7 @@ app.add_typer(mcp_app, name="mcp", help="Model Context Protocol server for AI as
 #: registration order, which follows import order).
 _HELP_ORDER = [
     "login", "logout", "whoami", "init", "doctor",
-    "search", "show", "ls", "read", "cite", "clone", "related", "versions",
+    "search", "show", "ls", "read", "context", "cite", "clone", "related", "versions",
     "check", "publish", "status", "list", "import",
 ]
 app.registered_commands.sort(

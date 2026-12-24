@@ -114,14 +114,14 @@ def serve(
     dataset: Optional[str] = typer.Option(
         None,
         "--dataset",
-        help="Offer only list_folder and read_file, for this one dataset (5 listings, 4 reads)",
+        help="Offer only get_context, list_folder (5 calls) and read_file (4), for this one dataset",
     ),
 ):
     """Run the MDF MCP server on stdio.
 
-    Exposes 11 read-only tools — search_datasets, get_dataset_card, get_citation,
-    list_files, list_folder, read_file, get_sample, get_versions, get_related, diff_versions,
-    resolve_doi — over the public MDF API.
+    Exposes 12 read-only tools — search_datasets, get_dataset_card, get_citation,
+    list_files, list_folder, read_file, get_context, get_sample, get_versions, get_related,
+    diff_versions, resolve_doi — over the public MDF API.
     The server never uses your own Globus login and cannot publish, edit or
     curate anything. list_folder works only when MDF_CLIENT_ID and
     MDF_CLIENT_SECRET are set for the server.

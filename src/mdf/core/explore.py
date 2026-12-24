@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 import posixpath
 import re
@@ -45,6 +46,8 @@ TABLE_ROWS = 5
 MAX_SHEETS = 20
 MAX_COLUMNS = 100
 MAX_CELL_CHARS = 200
+
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 
 #: Wall-clock cap on one listing or one read, in seconds.
 TIMEOUT = 30
@@ -91,13 +94,24 @@ def clean_path(path: Optional[str]) -> str:
     return "/".join(parts)
 
 
-def dataset_root(client: Any, source_id: str, version: Optional[str] = None) -> DatasetRoot:
-    """Find a dataset's folder from its card. ``client`` must be anonymous."""
+def public_card(client: Any, source_id: str, version: Optional[str] = None) -> Dict[str, Any]:
+    """A dataset's public record. ``client`` must be anonymous."""
     result = client.get_card(source_id, version=version, track=False)
     if not is_success(result):
         info = classify_api_error(result)
         raise ExploreError(str(info["kind"]), str(info["message"]), info["hint"])
-    card = result.get("card") if isinstance(result.get("card"), dict) else result
+    card = result.get("card") if isinstance(result.get("card"), dict) else dict(result)
+    return {**card, "source_id": source_id}
+
+
+def dataset_root(client: Any, source_id: str, version: Optional[str] = None) -> DatasetRoot:
+    """Find a dataset's folder from its card. ``client`` must be anonymous."""
+    return root_of(public_card(client, source_id, version))
+
+
+def root_of(card: Dict[str, Any]) -> DatasetRoot:
+    """The folder a public record points to."""
+    source_id = card["source_id"]
     path = _folder_of(card.get("data_sources") or [])
     if path is None:
         raise ExploreError(
@@ -302,19 +316,24 @@ def read_file(root: DatasetRoot, path: str, *, http: Any = None) -> Dict[str, An
     }
 
 
-def _fetch(root: DatasetRoot, rel: str, limit: int, http: Any) -> tuple:
-    """GET up to ``limit`` bytes anonymously: ``(data, file size or None, got it all)``."""
+def _fetch(root: DatasetRoot, rel: str, limit: int, http: Any, token: Optional[str] = None) -> tuple:
+    """GET up to ``limit`` bytes: ``(data, file size or None, got it all)``.
+
+    Anonymous unless :func:`author_metadata` passes ``token``. Redirects are
+    never followed, so a token can only reach the MDF data host.
+    """
     import httpx
 
     url = _MDF_HTTPS_BASE + quote(f"{root.path}/{rel}")
     deadline = time.monotonic() + TIMEOUT
     client = http or httpx.Client(timeout=TIMEOUT, follow_redirects=False)
     data = bytearray()
+    # "identity" + iter_raw: the limit counts real bytes, never unpacked ones.
+    headers = {"Accept-Encoding": "identity"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     try:
-        # "identity" + iter_raw: the limit counts real bytes, never unpacked ones.
-        with client.stream(
-            "GET", url, headers={"Accept-Encoding": "identity"}, follow_redirects=False
-        ) as response:
+        with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
             status = response.status_code
             # The data host answers a file you must sign in for with a redirect.
             if status in (401, 403) or 300 <= status < 400:
@@ -482,6 +501,72 @@ def _excel_text(data: bytes) -> tuple:
 
 
 # ---------------------------------------------------------------------------
+# What the authors typed into the old Globus publication form
+# ---------------------------------------------------------------------------
+
+AUTHOR_METADATA = "globus_metadata.json"
+#: The only fields read, whatever the form's prefix. The file also holds email
+#: addresses (submitter, provenance), so everything else is dropped unseen.
+_AUTHOR_FIELDS = {
+    "description", "subject", "material_composition", "material_type", "material_class",
+    "structure", "data_acquisition_method", "data_acquisition_location", "associated_doi",
+}
+
+
+def service_data_token() -> Optional[str]:
+    """A token to read the MDF collection as the service client; None without one."""
+    import globus_sdk
+
+    from mdf.auth.globus import DATA_MDF_SCOPE
+
+    client_id, secret = os.environ.get("MDF_CLIENT_ID"), os.environ.get("MDF_CLIENT_SECRET")
+    if not (client_id and secret):
+        return None
+    try:
+        tokens = globus_sdk.ConfidentialAppAuthClient(client_id, secret).oauth2_client_credentials_tokens(
+            requested_scopes=DATA_MDF_SCOPE
+        )
+    except globus_sdk.GlobusError:
+        return None
+    return tokens.by_resource_server.get(_NCSA_MDF_COLLECTION_UUID, {}).get("access_token")
+
+
+def author_metadata(root: DatasetRoot, token: Optional[str], *, http: Any = None) -> Dict[str, List[str]]:
+    """The descriptive fields of ``globus_metadata.json``: ``{field: [values]}``.
+
+    Most of these files need a sign-in. ``token`` is the service client's, never
+    a person's; the file name is fixed, so it cannot be used to read anything else.
+    """
+    data, _, complete = _fetch(root, AUTHOR_METADATA, 1024 * 1024, http, token)
+    try:
+        document = json.loads(data) if complete else None
+    except ValueError:
+        document = None
+    found: Dict[str, List[str]] = {}
+
+    def walk(value: Any, key: str = "") -> None:
+        if isinstance(value, dict):
+            if "key" in value and "value" in value:
+                walk(value["value"], str(value["key"]))
+                return
+            for name, child in value.items():
+                walk(child, name)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child, key)
+        else:
+            # "mdf-base:structure", "datacite:subject". Never "dc:description/provenance".
+            prefix, _, field = key.partition(":")
+            if field in _AUTHOR_FIELDS and (prefix.startswith("mdf-") or prefix == "datacite"):
+                text = EMAIL.sub("", _printable(str(value or ""))).strip()
+                if text and text not in found.setdefault(field, []):
+                    found[field].append(text)
+
+    walk(document)
+    return {field: values for field, values in found.items() if values}
+
+
+# ---------------------------------------------------------------------------
 # Budget for an agent locked to one dataset
 # ---------------------------------------------------------------------------
 
@@ -498,6 +583,7 @@ class Budget:
         self.source_id = source_id
         self.listings = 0
         self.reads = 0
+        self.contexts = 0
         self._lock = threading.Lock()
 
     def check_dataset(self, source_id: str) -> None:
@@ -514,6 +600,13 @@ class Budget:
                     "forbidden", f"All {self.LISTINGS} listings are used; answer with what you have"
                 )
             self.listings += 1
+
+    def spend_context(self) -> None:
+        """``get_context`` does its own, bounded listing and reading: once is enough."""
+        with self._lock:
+            if self.contexts:
+                raise ExploreError("forbidden", "get_context was already called; use its first answer")
+            self.contexts = 1
 
     def spend_read(self) -> None:
         with self._lock:

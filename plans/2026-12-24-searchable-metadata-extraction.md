@@ -2,7 +2,8 @@
 
 **Written** 2026-12-24, for an agent that has not seen MDF before. **Revised** the same day after listing the
 top-level folder of every public dataset.
-**Status:** the folder tools (Phase 1, step 1) are built. Nothing else is.
+**Status:** the folder tools (Phase 1, step 1) and the no-AI reader (Phase 2) are built and measured on all 973
+production datasets. Nothing is indexed yet. See "What the no-AI reader finds".
 
 ## Goal
 
@@ -61,6 +62,34 @@ Three things follow:
 | 2. A description of 100+ characters only | 203 | Read the description |
 | 3. File and folder names, sometimes a PDF or spreadsheet | 382 | **An agent explores** |
 | 4. Little beyond the title, or the folder could not be listed | 33 | Title only; say so |
+
+## What the no-AI reader finds
+
+Built 2026-12-24: `src/mdf/science/` (formula reader, reviewed vocabulary, fact extractor), `src/mdf/core/context.py`
+(collects the text), `mdf context <id>`, the MCP tool `get_context`, and `scripts/extract_context.py` for every dataset.
+
+Run on all 973 production datasets, 939 folders listed. The 40 test searches were fixed before any rule was written.
+"Today" is the staging search total, which includes loose one-word matches.
+
+| Search | Today | Reader finds | Not found today | Of those, only in files |
+|---|---|---|---|---|
+| CALPHAD | 6 | 45 | 39 | 21 |
+| density functional theory | 91 | 149 | 93 | 9 |
+| XRD | 9 | 40 | 31 | 11 |
+| VASP | 20 | 38 | 18 | 17 |
+| molybdenum disulfide | 12 | 24 | 18 | 2 |
+| bandgap | 3 | 21 | 18 | 1 |
+| LAMMPS | 7 | 15 | 8 | 7 |
+| superconductor | 0 | 6 | 6 | 1 |
+
+- 278 datasets are newly found by at least one of the 40 searches. Most of the gain is **synonyms**, not files.
+- 106 new matches were read against their evidence by the agent that wrote the rules: 3 were wrong, all since fixed. The
+  rules were tuned on samples of the same datasets, so repeat this on a hand-labelled set before using facts as filters.
+- **`globus_metadata.json` does add something:** in 61 of the 112 readable files, the form is the only source of at
+  least one fact (257 in all), mostly elements, facilities and compounds.
+- **Five folders hold other people's uploads.** The reader ignores their files and says so; see "Folders to look at by hand".
+- "Reader finds" is what the reader recognizes, not a full list of correct answers: it needs the search index's
+  own matches as well, so use `search_aliases` to add to today's index, not replace it.
 
 ## How it works
 
@@ -236,8 +265,7 @@ they come out slightly lower in the real crawl.
 **Sign-in-only files.** 23 of 25 sampled `globus_metadata.json` files redirect to a sign-in page, though their records
 are public. All 25 sampled `ORE.xml` files and all 61 newly found text READMEs were open.
 Of the 124 datasets with that file, 113 are in folders the crawl's client can list. `mdf read` cannot open the ones behind
-a sign-in, by design. If Decision 2 is yes, the collector needs its own signed-in read for that one file name; whether
-the crawl's client is allowed to do that is not tested.
+a sign-in, by design. `mdf context` reads that one file name with the crawl's client, never a person's login.
 
 ## Rules
 
@@ -330,13 +358,16 @@ load the rest, reindex (`scripts/reindex_search_from_store.py`), rebuild the vec
 | # | Question | Recommendation |
 |---|---|---|
 | 1 | Can the crawl have its own Globus client? | **Decided 2026-12-24: yes.** Registered and tested; see "Whose login?". |
-| 2 | May we use `globus_metadata.json` where the file needs a sign-in? | Yes, for the allowlisted fields only, and only in the 113 folders any Globus login can list. Leave the 11 in private folders alone. |
+| 2 | May we use `globus_metadata.json` where the file needs a sign-in? | **Decided 2026-12-24: yes**, for the allowlisted fields only. The crawl's client can read 112 of the 113 listable ones. |
 | 3 | Which model does the reading? | For the one-time run, the coding agent's own subagents, so no new key. Choose one for new datasets after Phase 4. |
 | 4 | Can inferred facts be used as filters? | Only for fields that reach 85% on the unseen set, always labelled. Otherwise text search only. |
-| 5 | What were the `pre-classification` snapshots of 2026-12-21 for? | They are in `connect_server/snapshots/`. Check before starting, in case similar work exists. |
+| 5 | What were the `pre-classification` snapshots of 2026-12-21 for? | **Answered:** a read-only baseline of production metadata. No classification results exist. |
 
 ## Folders to look at by hand
 
+- **Hold other people's uploads:** `f6031a4c-1492-4865-b956-b3fb6fe8ad28` (62 folders from several users),
+  `0aa383cf-0bf5-47c1-9326-cf52c24bf840`, `atmospheric_tide_entrain_bioclocks`, `d5b4b88e-3d82-4c0b-a185-92f0bfeeabc2`,
+  `c6a9203c-c4dd-4b20-8eff-c75f9077f0b5`. It looks as if a shared upload folder was copied instead of one dataset's.
 - **Not found:** `pub_1_bocchini_atom`, `pub_2_bocchini_atom`, `pub_3_reyes_microstructures`, `pub_5_reyes_microstructures`,
   `pub_6_sauza_influence`. All five are on Globus collection
   `61177e74-e1ce-11e7-8031-0a208f818180`, which Globus says does not exist, yet their records say the link is healthy.
@@ -358,5 +389,5 @@ load the rest, reindex (`scripts/reindex_search_from_store.py`), rebuild the vec
 ## Start here
 
 1. Read this file, then `search_client.py` (module notes and `build_gmeta_entry`), `metadata.py` and `embeddings.py` in `aws/v2`.
-2. Ask the maintainer about Decisions 2 and 5.
-3. Do Phase 1. Write the search test set before looking at any extraction output.
+2. Finish Phase 1 (the hand-labelled fact set) and start Phase 3; Phase 2 is done.
+3. The 40 test searches exist; the fact test set must be labelled without looking at extraction output.

@@ -52,7 +52,7 @@ package-dir = {"" = "src"}
 include-package-data = true
 
 [tool.setuptools.package-data]
-mdf = ["skills/**/*.md"]
+mdf = ["skills/**/*.md", "science/*.json"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mdf.version.__version__"}

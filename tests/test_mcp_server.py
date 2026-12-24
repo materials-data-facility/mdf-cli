@@ -27,6 +27,7 @@ EXPECTED_TOOLS = (
     "list_files",
     "list_folder",
     "read_file",
+    "get_context",
     "get_sample",
     "get_versions",
     "get_related",

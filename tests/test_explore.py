@@ -348,4 +348,4 @@ def test_locked_server_offers_only_the_folder_tools(locked):
     import asyncio
 
     tools = asyncio.run(mcp_server.create_server().list_tools())
-    assert {tool.name for tool in tools} == {"list_folder", "read_file"}
+    assert {tool.name for tool in tools} == {"get_context", "list_folder", "read_file"}
