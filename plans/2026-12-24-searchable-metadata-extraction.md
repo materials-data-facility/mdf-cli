@@ -83,8 +83,14 @@ Run on all 973 production datasets, 939 folders listed. The 40 test searches wer
 | superconductor | 0 | 6 | 6 | 1 |
 
 - 278 datasets are newly found by at least one of the 40 searches. Most of the gain is **synonyms**, not files.
-- 106 new matches were read against their evidence by the agent that wrote the rules: 3 were wrong, all since fixed. The
-  rules were tuned on samples of the same datasets, so repeat this on a hand-labelled set before using facts as filters.
+- **Fact accuracy: 80%** (95% interval 73 to 87). An independent reviewer graded 120 random new facts: 96 right, 20 wrong,
+  4 unclear. By source: author form 23 of 24 right, file names 43 of 53, README and similar files 30 of 43. This replaces the
+  first estimate (3 wrong in 106), made by the agent that wrote the rules. Not accurate enough to show or filter on yet.
+- **Search, tested offline and graded blind:** relevant datasets in the top 10 rose from 6.78 to 7.72 per search on the 40
+  searches above, and from 2.16 to 2.60 on 25 searches written without seeing the rules (95% interval of that gain: 0.0 to
+  0.96). Of all 65, 26 improved, 37 stayed the same and 2 got worse. Most of the gain comes from synonyms, not files.
+- Common errors to fix first: tools or methods a README only mentions, elements read from ordinary words, web addresses and
+  sample labels, space groups read as formulas, and calculation inputs filed as properties.
 - **`globus_metadata.json` does add something:** in 61 of the 112 readable files, the form is the only source of at
   least one fact (257 in all), mostly elements, facilities and compounds.
 - **Five folders hold other people's uploads.** The reader ignores their files and says so; see "Folders to look at by hand".
