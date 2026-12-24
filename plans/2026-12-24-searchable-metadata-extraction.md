@@ -2,7 +2,7 @@
 
 **Written** 2026-12-24, for an agent that has not seen MDF before. **Revised** the same day after listing the
 top-level folder of every public dataset.
-**Status:** plan only. Nothing here has been built.
+**Status:** the folder tools (Phase 1, step 1) are built. Nothing else is.
 
 ## Goal
 
@@ -95,7 +95,7 @@ One agent run per dataset in groups 1 to 3. It gets the packet and two read-only
 | Tool | Limits |
 |---|---|
 | `list_folder(path)` | Inside this dataset only; 2 levels below the top; 5 calls |
-| `read_text(path)` | 4 files; 64 KB each. Text and Markdown; first 2 pages of a PDF or Word file; sheet names and header rows of a spreadsheet; header row of a CSV |
+| `read_file(path)` | 4 files; 64 KB each. Text and Markdown; first 2 pages of a PDF; Word text; sheet names and first 5 rows of a spreadsheet; first 5 rows of a CSV |
 
 It chooses what to open, for example a README first, then a promising spreadsheet header. It stops when it
 can answer or the budget is spent, and returns JSON only. The limits are enforced by the tools, not the prompt.
@@ -211,15 +211,17 @@ This is useful beyond this project: any agent, or a visitor's own, could look in
 **What works today:** `mdf clone <id> --plan --files --json` lists files using the CLI's cached Globus login, but
 it walks the whole tree, which is too slow for large datasets. The data host serves files but cannot list folders.
 
-**Build in `mdf_client`:**
+**Built 2026-12-24 in `mdf_client`** (`src/mdf/core/explore.py`, tests in `tests/test_explore.py`):
 
-1. `mdf ls <source_id> [path]`: one folder, not recursive, with `--json`.
-2. `mdf read <source_id> <path>`: the start of one text-like file, with the limits above.
-3. The same two as tools in the MCP server (`src/mdf/mcp/server.py`), which the explorer agent uses.
+1. `mdf ls <source_id> [path]`: one folder, not recursive, with `--json`. Uses `MDF_CLIENT_ID`/`MDF_CLIENT_SECRET` when
+   set, otherwise the user's login.
+2. `mdf read <source_id> <path>`: the start of one text, CSV, PDF, Word or Excel file. It sends no credentials, so it only
+   reads files open to the public.
+3. The same two as MCP tools, `list_folder` and `read_file`. They never use a person's login.
+4. `mdf mcp serve --dataset <source_id>`: only those two tools, for that dataset, with the limits from step 3 enforced.
+   **Start one of these per dataset for the explorer agent.**
 
-Rules for both: resolve the folder from the public dataset card, never from a path the caller supplies; refuse `..`,
-absolute paths and redirects to other hosts; read-only; a time limit per call. Reuse the name checks in
-`_ls_recursive` (`src/mdf/core/agent.py`).
+The folder always comes from the public dataset card. `..`, absolute paths and redirects are refused.
 
 **Whose login?** Use the crawl's own Globus client, `6bab8ae3-5055-4683-9cf9-3633981b30b4`, registered 2026-12-24 with no
 roles. Its secret is in the maintainer's macOS keychain as `mdf-explorer-globus-secret`: read it at run time, and never
@@ -233,8 +235,9 @@ they come out slightly lower in the real crawl.
 
 **Sign-in-only files.** 23 of 25 sampled `globus_metadata.json` files redirect to a sign-in page, though their records
 are public. All 25 sampled `ORE.xml` files and all 61 newly found text READMEs were open.
-Of the 124 datasets with that file, 113 are in folders the crawl's client can list. Whether it can also read the file is
-not tested. See Decision 2.
+Of the 124 datasets with that file, 113 are in folders the crawl's client can list. `mdf read` cannot open the ones behind
+a sign-in, by design. If Decision 2 is yes, the collector needs its own signed-in read for that one file name; whether
+the crawl's client is allowed to do that is not tested.
 
 ## Rules
 
@@ -252,7 +255,7 @@ Each phase ends with a check. Phases 1 to 4 change nothing users can see and nee
 
 ### Phase 1: Tools and test sets
 
-1. Build `mdf ls` and `mdf read`, with tests for path escapes, redirects, limits and restricted datasets.
+1. **Done:** `mdf ls`, `mdf read` and the locked agent server.
 2. In a new worktree of `connect_server` (branch `metadata-extraction`, from `origin/perf-read-scale`), add
    `aws/v2/enrichment/`: the collector, schema and vocabulary. Keep data in a gitignored `enrichment-data/`.
 3. **Search test set, before any extraction:** about 40 queries a materials scientist would type (element, method,

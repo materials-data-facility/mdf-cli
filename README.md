@@ -102,14 +102,23 @@ path and the client's own one-liner are printed to stderr.
 | `get_dataset_card` | One dataset's full metadata card (prefers the API's compact `format=agent` card) |
 | `get_citation` | APA, BibTeX or RIS citation |
 | `list_files` | The dataset's file listing (name, size, format) |
+| `list_folder` | One folder of a dataset, live from Globus: names, types, sizes |
+| `read_file` | The start of one public file as text (README, CSV, PDF, Word, Excel) |
 | `get_sample` | A small sample of the data |
 | `get_versions` | Version history with per-version status and DOI |
 | `resolve_doi` | DOI (bare, `doi:`, or `doi.org` URL) → MDF `source_id` |
 
 **Read-only by construction.** Every tool is a GET against the public v2 API
-through an anonymous client: the server never logs in, never sees your
-credentials, and cannot publish, edit, curate or withdraw anything. Publishing
+through an anonymous client, or a read of a dataset's public files. The server
+never uses your own Globus login and cannot publish, edit, curate or withdraw
+anything. `list_folder` needs an identity, so it works only when the server has
+`MDF_CLIENT_ID` and `MDF_CLIENT_SECRET` set (a Globus service client with no
+special access); it lists what that client may see. Publishing
 stays a human action via `mdf publish` (or the `/mdf-publish` skill above).
+
+**One dataset only.** `mdf mcp serve --dataset <source_id>` offers just
+`list_folder` and `read_file`, for that dataset, with 5 listings (2 levels deep)
+and 4 reads. Use it to let an agent work out what a dataset contains.
 
 Service selection follows the CLI: `--service` / `--api-url` on `mdf mcp serve`,
 otherwise `MDF_API_URL`, `MDF_SERVICE`, then your `mdf config` default.
@@ -209,6 +218,10 @@ mdf show my_dataset_v1 --cite       # Include citation
 mdf show my_dataset_v1 --files      # Include the file list (--sample: a data sample)
 mdf show my_dataset_v1 --json       # Raw JSON output
 mdf show my_dataset_v1 --version 1.0  # Pin the record and citation
+
+mdf ls my_dataset_v1                # List its top folder, without downloading (needs a login)
+mdf ls my_dataset_v1 data/raw       # List a folder inside it
+mdf read my_dataset_v1 README.txt   # Print the start of a public text, CSV, PDF, Word or Excel file
 
 mdf clone my_dataset_v1 --plan          # What a download would do (reads the card only)
 mdf clone my_dataset_v1 --plan --files  # Also list every file (may need a login)

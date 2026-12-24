@@ -111,14 +111,20 @@ def serve(
     api_url: Optional[str] = typer.Option(
         None, "--api-url", help="Override API base URL (wins over --service)"
     ),
+    dataset: Optional[str] = typer.Option(
+        None,
+        "--dataset",
+        help="Offer only list_folder and read_file, for this one dataset (5 listings, 4 reads)",
+    ),
 ):
     """Run the MDF MCP server on stdio.
 
-    Exposes 9 read-only tools — search_datasets, get_dataset_card, get_citation,
-    list_files, get_sample, get_versions, get_related, diff_versions,
+    Exposes 11 read-only tools — search_datasets, get_dataset_card, get_citation,
+    list_files, list_folder, read_file, get_sample, get_versions, get_related, diff_versions,
     resolve_doi — over the public MDF API.
-    The server is anonymous: it never logs in and cannot publish, edit or
-    curate anything.
+    The server never uses your own Globus login and cannot publish, edit or
+    curate anything. list_folder works only when MDF_CLIENT_ID and
+    MDF_CLIENT_SECRET are set for the server.
 
     Started by an MCP client, not usually by hand: stdin/stdout carry the
     protocol. Print a client config with `mdf mcp install`.
@@ -126,6 +132,7 @@ def serve(
     Examples:
         mdf mcp serve
         mdf mcp serve --service prod
+        mdf mcp serve --dataset my_dataset_v1
     """
     try:
         from mdf.mcp import server as mcp_server
@@ -134,7 +141,7 @@ def serve(
         raise typer.Exit(code=EXIT_ERROR)
 
     try:
-        mcp_server.run_server(service=service, api_url=api_url)
+        mcp_server.run_server(service=service, api_url=api_url, dataset=dataset)
     except ImportError as exc:
         # The `mcp` SDK is an optional extra; say so instead of a traceback.
         err_console.print(

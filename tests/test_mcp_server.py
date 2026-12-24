@@ -25,6 +25,8 @@ EXPECTED_TOOLS = (
     "get_dataset_card",
     "get_citation",
     "list_files",
+    "list_folder",
+    "read_file",
     "get_sample",
     "get_versions",
     "get_related",
@@ -166,7 +168,7 @@ def fake_client(monkeypatch):
 
 
 class TestToolRegistry:
-    """The tool set is the contract: 7 read-only tools, no write tools."""
+    """The tool set is the contract: 11 read-only tools, no write tools."""
 
     def test_tool_names_are_the_seven_read_tools(self):
         assert mcp_server.TOOL_NAMES == EXPECTED_TOOLS
@@ -602,4 +604,4 @@ class TestMcpCliServe:
         )
         result = runner.invoke(mcp_app, ["serve", "--service", "prod"])
         assert result.exit_code == 0
-        assert seen == {"service": "prod", "api_url": None}
+        assert seen == {"service": "prod", "api_url": None, "dataset": None}

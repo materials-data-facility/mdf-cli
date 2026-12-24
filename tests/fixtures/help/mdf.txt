@@ -20,6 +20,8 @@
    Find & reuse
   search    Search public datasets.
   show      Show dataset details.
+  ls        List one folder of a dataset, without downloading it.
+  read      Print the start of one file in a dataset, without downloading it.
   cite      Get citation for a dataset.
   clone     Download a dataset from MDF.
   related   List datasets related to a given dataset.
