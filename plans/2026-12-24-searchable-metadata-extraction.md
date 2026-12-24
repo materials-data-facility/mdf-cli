@@ -221,12 +221,20 @@ Rules for both: resolve the folder from the public dataset card, never from a pa
 absolute paths and redirects to other hosts; read-only; a time limit per call. Reuse the name checks in
 `_ls_recursive` (`src/mdf/core/agent.py`).
 
-**Whose login?** Listing needs a Globus identity. The survey used the maintainer's, which may see folders the public
-cannot. The CLI already accepts `MDF_CLIENT_ID`/`MDF_CLIENT_SECRET`, so the crawl should run as its own Globus
-client with no special access. What it cannot see is then treated as not public.
+**Whose login?** Use the crawl's own Globus client, `6bab8ae3-5055-4683-9cf9-3633981b30b4`, registered 2026-12-24 with no
+roles. Its secret is in the maintainer's macOS keychain as `mdf-explorer-globus-secret`: read it at run time, and never
+print it or write it to a file. It needs one scope, `urn:globus:auth:scope:transfer.api.globus.org:all`.
+
+Tested on all 942 folders in 59 seconds: **917 list exactly as in the survey, and 25 are refused.** The survey used the
+maintainer's login, which could see those 25. Treat them as private: use only their public record, never their file
+names or contents. They are all 21 under `/hersam`, `/hersam_protected` and `/lauhon_protected`, plus `musinski_afrl_am_package`,
+`shade_afrl_am_package`, `dobo_is_ttiel` and `abrehabiruk_virtual_db`. The folder counts in this plan include them, so
+they come out slightly lower in the real crawl.
 
 **Sign-in-only files.** 23 of 25 sampled `globus_metadata.json` files redirect to a sign-in page, though their records
-are public. All 25 sampled `ORE.xml` files and all 61 newly found text READMEs were open. See Decision 2.
+are public. All 25 sampled `ORE.xml` files and all 61 newly found text READMEs were open.
+Of the 124 datasets with that file, 113 are in folders the crawl's client can list. Whether it can also read the file is
+not tested. See Decision 2.
 
 ## Rules
 
@@ -318,8 +326,8 @@ load the rest, reindex (`scripts/reindex_search_from_store.py`), rebuild the vec
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | Can the crawl have its own Globus client? | Yes. Register one with no special access. Until then, run it with your login but keep only files the public can open. |
-| 2 | May we use `globus_metadata.json` where the file needs a sign-in? | Yes, for the allowlisted fields only: authors wrote them to describe a public dataset. It covers 124 datasets. |
+| 1 | Can the crawl have its own Globus client? | **Decided 2026-12-24: yes.** Registered and tested; see "Whose login?". |
+| 2 | May we use `globus_metadata.json` where the file needs a sign-in? | Yes, for the allowlisted fields only, and only in the 113 folders any Globus login can list. Leave the 11 in private folders alone. |
 | 3 | Which model does the reading? | For the one-time run, the coding agent's own subagents, so no new key. Choose one for new datasets after Phase 4. |
 | 4 | Can inferred facts be used as filters? | Only for fields that reach 85% on the unseen set, always labelled. Otherwise text search only. |
 | 5 | What were the `pre-classification` snapshots of 2026-12-21 for? | They are in `connect_server/snapshots/`. Check before starting, in case similar work exists. |
@@ -347,5 +355,5 @@ load the rest, reindex (`scripts/reindex_search_from_store.py`), rebuild the vec
 ## Start here
 
 1. Read this file, then `search_client.py` (module notes and `build_gmeta_entry`), `metadata.py` and `embeddings.py` in `aws/v2`.
-2. Ask the maintainer about Decisions 1, 2 and 5.
+2. Ask the maintainer about Decisions 2 and 5.
 3. Do Phase 1. Write the search test set before looking at any extraction output.
