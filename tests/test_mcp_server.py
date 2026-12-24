@@ -25,8 +25,13 @@ EXPECTED_TOOLS = (
     "get_dataset_card",
     "get_citation",
     "list_files",
+    "list_folder",
+    "read_file",
+    "get_context",
     "get_sample",
     "get_versions",
+    "get_related",
+    "diff_versions",
     "resolve_doi",
 )
 
@@ -109,20 +114,40 @@ class FakeClient:
         # ``_resolve_doi`` passes the query positionally; the MCP tool by name.
         return self._reply("search", query=query, **kwargs)
 
-    def get_card(self, source_id, version=None):
-        return self._reply("get_card", source_id=source_id, version=version)
+    def get_card(self, source_id, version=None, *, format=None, track=None):
+        self.calls.append(
+            ("get_card", {"source_id": source_id, "version": version, "format": format, "track": track})
+        )
+        if format == "agent" and "get_card_agent" in self.responses:
+            value = self.responses["get_card_agent"]
+        else:
+            value = self.responses.get("get_card", {"success": True})
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     def get_citation(self, source_id, format="all", version=None):
         return self._reply("get_citation", source_id=source_id, format=format, version=version)
 
-    def dataset_files(self, source_id):
-        return self._reply("dataset_files", source_id=source_id)
+    def dataset_files(self, source_id, *, track=None):
+        return self._reply("dataset_files", source_id=source_id, track=track)
 
-    def dataset_sample(self, source_id):
-        return self._reply("dataset_sample", source_id=source_id)
+    def dataset_sample(self, source_id, *, track=None):
+        return self._reply("dataset_sample", source_id=source_id, track=track)
 
-    def versions(self, source_id):
-        return self._reply("versions", source_id=source_id)
+    def versions(self, source_id, limit=50, offset=0):
+        return self._reply("versions", source_id=source_id, limit=limit, offset=offset)
+
+    def related_by_author(self, source_id, limit=20):
+        return self._reply("related_by_author", source_id=source_id, limit=limit)
+
+    def similar_by_embedding(self, source_id, limit=10):
+        return self._reply("similar_by_embedding", source_id=source_id, limit=limit)
+
+    def version_diff(self, source_id, from_version, to_version):
+        return self._reply(
+            "version_diff", source_id=source_id, from_version=from_version, to_version=to_version
+        )
 
     def _request(self, method, path, params=None):
         return self._reply("_request", method=method, path=path, params=params)
@@ -144,7 +169,7 @@ def fake_client(monkeypatch):
 
 
 class TestToolRegistry:
-    """The tool set is the contract: 7 read-only tools, no write tools."""
+    """The tool set is the contract: 11 read-only tools, no write tools."""
 
     def test_tool_names_are_the_seven_read_tools(self):
         assert mcp_server.TOOL_NAMES == EXPECTED_TOOLS
@@ -216,29 +241,46 @@ class TestSearchDatasets:
 
 class TestGetDatasetCard:
     def test_prefers_the_agent_format(self, fake_client):
-        client = fake_client(_request=AGENT_CARD_RESPONSE)
+        client = fake_client(get_card_agent=AGENT_CARD_RESPONSE)
         out = mcp_server.get_dataset_card("foundry_wei_atom_locating_benchmark")
         assert out["format"] == "agent"
         assert out["card"]["loading_recipe"]["python"].startswith("from foundry_ml")
         method, kwargs = client.calls[0]
-        assert method == "_request"
-        assert kwargs["params"]["format"] == "agent"
+        assert method == "get_card"
+        assert kwargs["format"] == "agent"
+        assert kwargs["track"] is False
 
     def test_falls_back_to_the_normal_card(self, fake_client):
-        client = fake_client(_request=NOT_FOUND, get_card=CARD_RESPONSE)
+        unsupported_format = ApiResult({"detail": "Unsupported format"}, status_code=422)
+        client = fake_client(get_card_agent=unsupported_format, get_card=CARD_RESPONSE)
         out = mcp_server.get_dataset_card("foundry_wei_atom_locating_benchmark")
         assert out["format"] == "card"
         assert out["version"] == "1.1"
         assert out["card"]["title"].startswith("Benchmark Dataset")
-        assert [name for name, _ in client.calls] == ["_request", "get_card"]
+        assert [(name, kw["format"]) for name, kw in client.calls] == [
+            ("get_card", "agent"),
+            ("get_card", None),
+        ]
+
+    def test_does_not_fall_back_on_not_found_or_network_error(self, fake_client):
+        client_404 = fake_client(get_card_agent=NOT_FOUND, get_card=CARD_RESPONSE)
+        out_404 = mcp_server.get_dataset_card("missing_ds")
+        assert out_404["error"]["kind"] == "not_found"
+        assert len(client_404.calls) == 1
+
+        net_err = ApiResult({"success": False, "error": "Connection failed"})
+        client_net = fake_client(get_card_agent=net_err, get_card=CARD_RESPONSE)
+        out_net = mcp_server.get_dataset_card("ds_net")
+        assert out_net["error"]["kind"] == "network"
+        assert len(client_net.calls) == 1
 
     def test_version_is_forwarded(self, fake_client):
-        client = fake_client(_request=AGENT_CARD_RESPONSE)
+        client = fake_client(get_card_agent=AGENT_CARD_RESPONSE)
         mcp_server.get_dataset_card("x", version="1.0")
-        assert client.calls[0][1]["params"]["version"] == "1.0"
+        assert client.calls[0][1]["version"] == "1.0"
 
     def test_missing_dataset_returns_the_error_envelope(self, fake_client):
-        fake_client(_request=NOT_FOUND, get_card=NOT_FOUND)
+        fake_client(get_card_agent=NOT_FOUND, get_card=NOT_FOUND)
         out = mcp_server.get_dataset_card("no_such_dataset")
         assert set(("kind", "message", "hint")) <= set(out["error"])
         assert out["error"]["kind"] == "not_found"
@@ -269,7 +311,7 @@ class TestGetCitation:
         assert out["citation"] == "Wei, J. (2021)."
         assert client.calls[0][1]["format"] == "apa"
 
-    @pytest.mark.parametrize("bad", ["chicago", "datacite", "all"])
+    @pytest.mark.parametrize("bad", ["chicago", "all"])
     def test_unsupported_format_is_rejected_locally(self, fake_client, bad):
         client = fake_client()
         out = mcp_server.get_citation("abc", format=bad)
@@ -455,7 +497,7 @@ class TestServerRegistration:
 
         search = schema(tools["search_datasets"])
         assert set(search["properties"]) == {
-            "query", "limit", "year", "organization", "author", "keyword", "domain", "sort",
+            "query", "limit", "offset", "year", "organization", "author", "keyword", "domain", "sort",
         }
         assert "query" not in search.get("required", [])
         card = schema(tools["get_dataset_card"])
@@ -563,4 +605,4 @@ class TestMcpCliServe:
         )
         result = runner.invoke(mcp_app, ["serve", "--service", "prod"])
         assert result.exit_code == 0
-        assert seen == {"service": "prod", "api_url": None}
+        assert seen == {"service": "prod", "api_url": None, "dataset": None}

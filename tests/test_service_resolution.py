@@ -7,7 +7,7 @@ import httpx
 from mdf.auth import globus
 from mdf.core import config as core_config
 from mdf.core.agent import MDFAgent
-from mdf.core.backend_client import BackendClient, _V2_API_URLS, _api_url_for_service
+from mdf.core.backend_client import BackendClient, _V2_API_URLS, _api_url_for_service, site_url_for
 
 
 def test_v2_api_url_map_is_pinned():
@@ -17,6 +17,19 @@ def test_v2_api_url_map_is_pinned():
         "staging": "https://3xicgt0g7l.execute-api.us-east-1.amazonaws.com/staging",
         "local": "http://127.0.0.1:8080",
     }
+
+
+def test_site_url_only_for_services_with_a_site(monkeypatch):
+    monkeypatch.delenv("MDF_API_URL", raising=False)
+    assert site_url_for("prod") == "https://materialsdatafacility.org"
+    assert site_url_for("staging") == "https://staging.materialsdatafacility.org"
+    assert site_url_for("dev") is None
+    assert site_url_for("no-such-service") is None
+    # A custom API has no known site; an explicit known API URL still maps.
+    assert site_url_for("staging", api_url="https://example.org/api") is None
+    assert site_url_for(None, api_url=_V2_API_URLS["prod"] + "/") == "https://materialsdatafacility.org"
+    monkeypatch.setenv("MDF_API_URL", "https://example.org/api")
+    assert site_url_for("staging") is None
 
 
 def test_resolve_service_defaults_to_staging(monkeypatch, tmp_path):

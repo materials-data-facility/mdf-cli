@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional
 
 import typer
@@ -9,17 +10,17 @@ from rich.markup import escape
 
 from mdf.cli import theme
 from mdf.cli.app import PANEL_EXPLORE, app
-from mdf.cli.commands._shared import (
-    _add_id_column,
-    _add_title_column,
-    _one_line,
-    _or_dash,
-)
+from rich.console import Group, RenderableType
+from rich.padding import Padding
+from rich.text import Text
+
+from mdf.cli.commands._shared import _command_hint
 from mdf.cli.formatting import (
     EXIT_AUTH,
     EXIT_NETWORK,
     EXIT_USAGE,
     api_spinner,
+    author_name,
     chrome,
     classify_api_error,
     console,
@@ -27,6 +28,7 @@ from mdf.cli.formatting import (
     is_success,
     json_fail,
     json_ok,
+    normalize_license,
     status_code_of,
 )
 from mdf.cli.options import (
@@ -79,7 +81,9 @@ def _render_search_facets(
         for bucket in buckets[:6]:
             if not isinstance(bucket, dict):
                 continue
-            value = str(bucket.get("value", ""))
+            value = str(bucket.get("value") or "").strip()
+            if not value:
+                continue
             count = bucket.get("count")
             label = f"{escape(value)} [secondary]({theme.number(count)})[/secondary]"
             if value in chosen:
@@ -98,6 +102,61 @@ def _render_search_facets(
         table.add_row(flag or display_name, "  ".join(rendered))
     console.print(table)
 
+
+
+def _files_label(count: int) -> str:
+    return f"{count:,} file{'' if count == 1 else 's'}"
+
+
+def _positive_count(value: Any, fmt) -> str:
+    """``fmt(value)`` for a positive number; "" when missing, zero or not numeric."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    return fmt(number) if number > 0 else ""
+
+
+def _search_hit(item: Dict[str, Any], *, brief: bool = False) -> RenderableType:
+    """Render one search result as an ID line, a wrapped title, and the authors.
+
+    ``<source_id>  ·  v<version>  ·  <year>  ·  <doi>  ·  <size>  ·  <N files>  ·  <license>``
+    ``   <title, wrapped, never cut>``
+    ``   <first four authors; +N more>``
+    """
+    head = Text(no_wrap=False, overflow="fold")
+    head.append(str(item.get("source_id") or ""), style="id")
+    title = " ".join(str(item.get("title") or "").split()) or "Untitled"
+    if brief:
+        if item.get("publication_year"):
+            head.append(f"  {item['publication_year']}", style="secondary")
+        head.append(f"  {title}", style="bold")
+        return head
+    for value, style in (
+        (f"v{item['version']}" if item.get("version") else "", "secondary"),
+        (item.get("publication_year") or "", "secondary"),
+        (item.get("doi") or "", "secondary"),
+        (_positive_count(item.get("size_bytes"), theme.human_size), "secondary"),
+        (_positive_count(item.get("file_count"), _files_label), "secondary"),
+        (normalize_license(item.get("license")) or "", "secondary"),
+    ):
+        if value:
+            head.append("  ·  ", style="secondary")
+            head.append(str(value), style=style)
+
+    body = Text(title, style="bold")
+    authors = [
+        name
+        for name in (author_name(a) for a in (item.get("authors") or []))
+        if name
+    ]
+    if authors:
+        shown = "; ".join(authors[:4])
+        if len(authors) > 4:
+            shown += f"; +{len(authors) - 4} more"
+        body.append("\n")
+        body.append(shown, style="secondary")
+    return Group(head, Padding(body, (0, 0, 0, 3)))
 
 
 @app.command("search", rich_help_panel=PANEL_EXPLORE)
@@ -131,7 +190,9 @@ def search(
         help="Use vector semantic search (title + description embeddings). Datasets only.",
     ),
     json_output: JsonOpt = False,
-    brief: bool = typer.Option(False, "--brief", "-b", help="Minimal JSON: title, authors, doi (requires --json)"),
+    brief: bool = typer.Option(
+        False, "--brief", "-b", help="Compact results without facets. With --json, return essential fields only."
+    ),
     service: ServiceOpt = None,
     token: TokenOpt = None,
     dev_user: DevUserOpt = None,
@@ -146,6 +207,7 @@ def search(
 
     Examples:
         mdf search "perovskite"
+        mdf search "perovskite" --brief --limit 5
         mdf search                                  # browse the newest datasets
         mdf search "band gap" --year 2021 --limit 5
         mdf search --organization "MDF Open" --sort newest
@@ -179,6 +241,9 @@ def search(
     if limit > 50:
         chrome(json_output).print("[warn]--limit capped at 50 (the service maximum); use --offset to page[/warn]")
         limit = 50
+    if offset < 0 or offset + limit > 10000:
+        _usage("Use a nonnegative --offset with --offset + --limit at most 10000.",
+               "narrow the search or reduce the page size")
     if semantic and not query:
         _usage(
             "--semantic needs a query to embed.",
@@ -291,49 +356,69 @@ def search(
         ))
         raise typer.Exit(code=exit_code_for(result))
 
+    def page_hint(label: str, start: int) -> None:
+        size = min(limit, 10000 - start)
+        if api_url or (query and query.startswith("-")):
+            console.print(f"[hint]{label}: repeat this search with --limit {size} --offset {start}[/hint]")
+            return
+        args = []
+        if query:
+            args.append(query)
+        for name, values in active_filters.items():
+            for value in values:
+                args.extend([f"--{name}", value])
+        if sort:
+            args.extend(["--sort", sort])
+        if brief:
+            args.append("--brief")
+        if size != 20:
+            args.extend(["--limit", str(size)])
+        args.extend(["--offset", str(start)])
+        _command_hint(label, "search", *args, service=service)
+
     if result.get("results"):
         total = result.get("total", 0)
         shown = len(result["results"])
         subject = (
             f"[bold]results for[/bold] [accent]'{escape(str(result.get('query')))}'[/accent]"
             if result.get("query")
-            else "[bold]newest datasets[/bold]"
+            else "[bold]datasets[/bold]"
         )
-        console.print(f"\n{theme.SEARCH} [bold]Found[/bold] {theme.number(total)} {subject}\n")
-
-        table = theme.table()
-        # The ID comes first and is never truncated: it is what the next
-        # command (`mdf show <id>`) needs, copied verbatim (CLI-U5).
-        _add_id_column(
-            table,
-            "ID",
-            [item.get("source_id") or item.get("stream_id") for item in result["results"]],
+        order = "semantic" if semantic else sort or ("relevance" if query else "newest")
+        if not query and order == "relevance":
+            order = "newest"
+        end = offset + shown
+        destination = "custom API" if api_url or os.environ.get("MDF_API_URL") else escape(resolved)
+        console.print(f"\n{theme.SEARCH} [bold]Found[/bold] {theme.number(total)} {subject}")
+        console.print(
+            f"[secondary]Showing {offset + 1:,}–{end:,}  ·  {order.replace('_', ' ')}"
+            f"  ·  {destination}[/secondary]\n"
         )
-        # No Type/Status columns: public search only returns published
-        # datasets, and a full-width ID leaves no room for constant columns.
-        table.add_column("Version", style="secondary", no_wrap=True)
-        table.add_column("DOI", style="secondary", no_wrap=True)
-        _add_title_column(table)
 
+        # One block per hit instead of a table: a table has to choose between
+        # cutting the ID (what `mdf show` needs) and cutting the title (what the
+        # reader needs), and at 80 columns it cut both. Here the ID leads its
+        # own line, whole (CLI-U5), and the title wraps underneath, whole.
         for item in result["results"]:
-            table.add_row(
-                escape(str(item.get("source_id") or "")),
-                escape(_or_dash(item.get("version"))),
-                escape(_or_dash(item.get("doi"))),
-                _one_line(item.get("title")),
-            )
+            console.print(_search_hit(item, brief=brief))
+            if not brief:
+                console.print()
 
-        console.print(table)
-        _render_search_facets(result.get("facets"), active_filters)
+        if not brief:
+            _render_search_facets(result.get("facets"), active_filters)
 
-        next_steps = []
+        console.print()
         first = result["results"][0]
-        if first.get("source_id"):
-            next_steps.append(f"mdf show {escape(str(first['source_id']))}")
-        if isinstance(total, int) and offset + shown < total:
-            next_steps.append(f"--offset {offset + shown} for the next page")
-        if next_steps:
-            console.print(f"\n[hint]Next: {'  ·  '.join(next_steps)}[/hint]")
+        if first.get("source_id") and not api_url:
+            _command_hint("Inspect", "show", str(first["source_id"]), service=service)
+        if not semantic and isinstance(total, int) and end < total:
+            if end < 10000:
+                page_hint("Next page", end)
+            else:
+                console.print("[hint]Search window reached. Narrow the query or add a filter.[/hint]")
+    elif offset:
+        console.print(f"\nNo results at offset {offset:,}.")
+        page_hint("First page", 0)
     else:
         subject = f"'{escape(query)}'" if query else "the current filters"
         hints = []
@@ -342,17 +427,19 @@ def search(
                 "drop a filter: "
                 + ", ".join(f"--{name}" for name in sorted(active_filters))
             )
-        if query:
-            hints.append(
-                f"broaden the query, e.g. `mdf search \"{escape(query.split()[0] if query.split() else query)}\"`"
-            )
-        if not semantic and query:
+        if query and len(query.split()) > 1:
+            hints.append("try fewer search terms")
+        if not semantic and query and not active_filters:
             hints.append("try `--semantic` for meaning-based matching")
-        hints.append("list your own submissions with `mdf list`")
+        if query or active_filters:
+            hints.append("browse recent datasets with `mdf search`")
+        else:
+            hints.append("check the selected service with `mdf doctor`")
         console.print()
         console.print(theme.empty_panel(
             f"No results found for {subject}",
             title="no matches",
             hints=hints,
         ))
-        _render_search_facets(result.get("facets"), active_filters)
+        if not brief:
+            _render_search_facets(result.get("facets"), active_filters)

@@ -20,6 +20,9 @@
    Find & reuse
   search    Search public datasets.
   show      Show dataset details.
+  ls        List one folder of a dataset, without downloading it.
+  read      Print the start of one file in a dataset, without downloading it.
+  context   Work out what a dataset is about: materials, methods, properties, software.
   cite      Get citation for a dataset.
   clone     Download a dataset from MDF.
   related   List datasets related to a given dataset.
@@ -27,7 +30,7 @@
 
    Publish
   check     Run every check `mdf publish --submit` runs, without uploading anything.
-  publish   Publish a dataset to MDF Connect.
+  publish   Preview a dataset or submit it for curation.
   status    Check a submission's status (default: your last publish).
   list      List your submitted datasets.
   import    Import a dataset from an external repository or a DataCite DOI.

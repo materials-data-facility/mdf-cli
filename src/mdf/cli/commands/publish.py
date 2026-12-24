@@ -31,6 +31,7 @@ from mdf.cli.formatting import (
     emit_json,
     emit_json_result,
     err_console,
+    format_authors,
     format_status_badge,
     is_success,
     json_fail,
@@ -71,7 +72,26 @@ def publish(
     title: Optional[str] = typer.Option(None, "--title", "-t", help="Dataset title"),
     author: Optional[List[str]] = typer.Option(None, "--author", "-a", help="Author name (repeatable)"),
     description: Optional[str] = typer.Option(None, "--description", "-d", help="Dataset description"),
-    dry_run: bool = typer.Option(True, "--dry-run/--submit", help="Preview without submitting"),
+    acl: Optional[List[str]] = typer.Option(
+        None,
+        "--acl",
+        help=(
+            "Access control: 'public', 'urn:globus:groups:id:<uuid>' (Globus Group), "
+            "or 'urn:globus:auth:identity:<uuid>' / bare UUID (user identity) (repeatable)"
+        ),
+    ),
+    cover: Optional[str] = typer.Option(
+        None,
+        "--cover",
+        help="Cover photo: local image file (JPEG/PNG/WebP) or relative path inside the dataset",
+    ),
+    cover_alt: Optional[str] = typer.Option(
+        None, "--cover-alt", help="Accessible alt text for the cover photo"
+    ),
+    cover_caption: Optional[str] = typer.Option(
+        None, "--cover-caption", help="Caption or credit for the cover photo"
+    ),
+    dry_run: bool = typer.Option(True, "--dry-run/--submit", help="Preview by default. Use --submit to send for review."),
     test: bool = typer.Option(False, "--test", help="Submit to test environment"),
     update: bool = typer.Option(
         False,
@@ -87,15 +107,15 @@ def publish(
     token: TokenOpt = None,
     dev_user: DevUserOpt = None,
 ):
-    """Publish a dataset to MDF Connect.
+    """Preview a dataset or submit it for curation.
 
     Three modes:
 
     1. Direct (data args provided):
-        mdf publish ./data/ --title "My Dataset" --author "Jane" --submit
+        mdf publish ./data/ --title "My Dataset" --author "Jane"
 
     2. Manifest (mdf.yaml in current directory):
-        mdf publish --submit
+        mdf publish
 
     3. Manifest + overrides:
         mdf publish --title "New Title" --submit
@@ -126,6 +146,10 @@ def publish(
         title=title,
         author=author,
         description=description,
+        acl=acl,
+        cover=cover,
+        cover_alt=cover_alt,
+        cover_caption=cover_caption,
         dry_run=dry_run,
         test=test,
         update=update,
@@ -149,6 +173,14 @@ def check(
     title: Optional[str] = typer.Option(None, "--title", "-t", help="Dataset title"),
     author: Optional[List[str]] = typer.Option(None, "--author", "-a", help="Author name (repeatable)"),
     description: Optional[str] = typer.Option(None, "--description", "-d", help="Dataset description"),
+    acl: Optional[List[str]] = typer.Option(
+        None,
+        "--acl",
+        help=(
+            "Access control: 'public', 'urn:globus:groups:id:<uuid>' (Globus Group), "
+            "or 'urn:globus:auth:identity:<uuid>' / bare UUID (user identity) (repeatable)"
+        ),
+    ),
     update: bool = typer.Option(False, "--update", "-u", help="Check an update: --update [ID]"),
     json_output: JsonOpt = False,
     service: ServiceOpt = None,
@@ -175,6 +207,7 @@ def check(
         title=title,
         author=author,
         description=description,
+        acl=acl,
         dry_run=True,
         test=False,
         update=update,
@@ -191,13 +224,27 @@ def check(
 
 
 def _flag_manifest(
-    *, title: Optional[str], author: Optional[List[str]], description: Optional[str]
+    *,
+    title: Optional[str],
+    author: Optional[List[str]],
+    description: Optional[str],
+    acl: Optional[List[str]] = None,
+    cover: Optional[str] = None,
+    cover_alt: Optional[str] = None,
+    cover_caption: Optional[str] = None,
 ) -> "ManifestConfig":
     """A manifest holding only the metadata flags actually given (for merging)."""
-    from mdf.models.config import ManifestConfig
+    from mdf.models.config import CoverPhotoConfig, ManifestConfig
 
     given = {"title": title, "authors": author, "description": description}
-    return ManifestConfig(**{key: value for key, value in given.items() if value})
+    fields = {key: value for key, value in given.items() if value}
+    if acl is not None:
+        fields["acl"] = list(acl)
+    if cover or cover_alt or cover_caption:
+        fields["cover_photo"] = CoverPhotoConfig(
+            path=cover, alt=cover_alt, caption=cover_caption
+        )
+    return ManifestConfig(**fields)
 
 
 
@@ -276,7 +323,16 @@ def _update_manifest(
         console.print(theme.error_panel(escape(message), title=f"Could not load {target_id}"))
         raise typer.Exit(code=EXIT_NETWORK)
 
-    manifest = merge_manifests(merge_manifests(manifest_from_metadata(metadata), yaml_layer), flags)
+    base_manifest = manifest_from_metadata(metadata)
+    # Preserve the dataset's existing v2.1 top-level ACL (falling back to
+    # dataset_mdata.acl) so dry-run/check accurately show inherited visibility.
+    inherited_acl = submission.get("acl") if isinstance(submission, dict) else None
+    if inherited_acl is None:
+        inherited_acl = metadata.get("acl")
+    if isinstance(inherited_acl, list) and inherited_acl:
+        base_manifest.acl = list(inherited_acl)
+
+    manifest = merge_manifests(merge_manifests(base_manifest, yaml_layer), flags)
     manifest.source_id = submission.get("source_id") or target_id
     manifest.data_sources = list(data)
     manifest.update_metadata_only = not data
@@ -290,6 +346,10 @@ def _run_publish(
     title: Optional[str],
     author: Optional[List[str]],
     description: Optional[str],
+    acl: Optional[List[str]] = None,
+    cover: Optional[str] = None,
+    cover_alt: Optional[str] = None,
+    cover_caption: Optional[str] = None,
     dry_run: bool,
     test: bool,
     update: bool,
@@ -318,7 +378,15 @@ def _run_publish(
                 update_id=update_id,
                 data=data,
                 manifest_path=manifest_path if manifest_path.exists() else None,
-                flags=_flag_manifest(title=title, author=author, description=description),
+                flags=_flag_manifest(
+                    title=title,
+                    author=author,
+                    description=description,
+                    acl=acl,
+                    cover=cover,
+                    cover_alt=cover_alt,
+                    cover_caption=cover_caption,
+                ),
                 json_output=json_output,
                 resolved=resolved,
                 api_url=api_url,
@@ -336,6 +404,13 @@ def _run_publish(
                     title="Missing metadata",
                     hint='example: mdf publish ./data/ --title "My Dataset" --author "Jane"',
                 )
+        from mdf.models.config import CoverPhotoConfig
+
+        cover_cfg = (
+            CoverPhotoConfig(path=cover, alt=cover_alt, caption=cover_caption)
+            if (cover or cover_alt or cover_caption)
+            else None
+        )
         cfg = GlobalConfig()
         manifest = ManifestConfig(
             title=title,
@@ -344,10 +419,14 @@ def _run_publish(
             data_sources=list(data),
             publisher=cfg.publisher,
             organization=cfg.organization,
+            acl=list(acl) if acl is not None else None,
+            cover_photo=cover_cfg,
         )
         agent = MDFAgent(root=None, manifest=manifest)
 
     elif manifest_mode:
+        from mdf.models.config import CoverPhotoConfig
+
         agent = MDFAgent.from_manifest(".")
         if title:
             agent.manifest.title = title
@@ -355,6 +434,24 @@ def _run_publish(
             agent.manifest.authors = author
         if description:
             agent.manifest.description = description
+        if acl is not None:
+            agent.manifest.acl = list(acl)
+        if cover or cover_alt or cover_caption:
+            existing_cov = agent.manifest.cover_photo
+            if isinstance(existing_cov, str):
+                base_cov = CoverPhotoConfig(path=existing_cov)
+            elif isinstance(existing_cov, CoverPhotoConfig):
+                base_cov = existing_cov.model_copy()
+            else:
+                base_cov = CoverPhotoConfig()
+            if cover:
+                base_cov.path = cover
+                base_cov.dataset_path = None
+            if cover_alt is not None:
+                base_cov.alt = cover_alt
+            if cover_caption is not None:
+                base_cov.caption = cover_caption
+            agent.manifest.cover_photo = base_cov
         if not agent.manifest.data_sources:
             agent.manifest.data_sources = ["."]
 
@@ -364,8 +461,8 @@ def _run_publish(
             "No data paths provided and no mdf.yaml found",
             title="Nothing to publish",
             detail=(
-                "Direct mode:    mdf publish ./data/ --title \"My Dataset\" --author \"Jane\" --submit\n"
-                "Manifest mode:  mdf init  →  mdf publish --submit"
+                "Direct mode:    mdf publish ./data/ --title \"My Dataset\" --author \"Jane\"\n"
+                "Manifest mode:  mdf init  →  mdf publish  →  mdf check"
             ),
             hint="run `mdf init` to create an mdf.yaml in this directory",
         )
@@ -448,20 +545,29 @@ def _run_publish(
         if json_output:
             emit_json({"success": True, "dry_run": True, "payload": payload, "preflight": preflight})
             return
-        _render_preflight(preflight, title="Publish preflight")
-        target = api_url or _api_url_for_service(resolved)
         console.print()
-        console.print(theme.rule("Dry run — would update" if update else "Dry run — would submit"))
-        console.print(f"[label]Target:[/label] {escape(str(target))} [secondary]({escape(resolved)})[/secondary]")
+        action = "New version" if update else "New dataset"
+        console.print(theme.rule(f"Dry run · {action}"))
+        console.print(f"[bold]{escape(str(payload.get('title') or 'Untitled'))}[/bold]")
+        console.print(escape(format_authors(payload.get("authors"))))
         if update:
             console.print(f"[label]Source ID:[/label] {theme.ident(agent.manifest.source_id)}")
+        console.print("[secondary]Nothing uploaded or submitted.[/secondary]")
+        _render_preflight(preflight, title="Local checks")
+        if _targets_staging(resolved, api_url):
+            console.print(f"[warn]{_STAGING_DOI_NOTICE}[/warn]")
         console.print()
+        console.print(theme.rule("Submission payload"))
         console.print(theme.json_syntax(payload))
         console.print()
-        console.print(theme.panel(
-            "[id]mdf publish --update --submit[/id]" if update else "[id]mdf publish --submit[/id]",
-            title=f"{theme.PACKAGE} Ready to publish",
-        ))
+        if not update and agent.manifest.source_id:
+            console.print("[warn]Already published. Preview a new version with --update first.[/warn]")
+        else:
+            console.print("[bold]Before submitting[/bold]")
+            mode = " --update" if update else ""
+            console.print(f"1. Run [id]mdf check{mode}[/id] to verify login and connectivity.")
+            console.print(f"2. Run [id]mdf publish{mode} --submit[/id] to send for review.")
+            console.print("[hint]Keep the same ID, paths, metadata and service options in both commands.[/hint]")
         return
 
     # Two-tier byte-accurate transfer UI (job + per-file), rendered on stderr.
@@ -514,10 +620,11 @@ def _run_publish(
         return
 
     if published:
+        status_val = result.get("status") or "pending_curation"
         detail = theme.detail_table(label_width=11)
         detail.add_row("Source ID", theme.ident(source_id_val))
         detail.add_row("Service", escape(str(resolved)))
-        detail.add_row("Status", format_status_badge("pending_curation"))
+        detail.add_row("Status", format_status_badge(status_val))
         if version_val:
             detail.add_row("Version", theme.ident(version_val))
         console.print()
@@ -525,7 +632,7 @@ def _run_publish(
             detail,
             title="Updated successfully!" if update else "Published successfully!",
             emoji=theme.PACKAGE,
-            subtitle="awaiting curation",
+            subtitle="awaiting curation" if status_val == "pending_curation" else status_val.replace("_", " "),
         ))
         if saved_to_manifest:
             console.print(

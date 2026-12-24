@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Optional
 
@@ -61,8 +62,9 @@ from mdf.cli.theme import console, err_console  # noqa: F401
 def format_status_badge(status: str) -> str:
     """Return a glyph + word badge for a submission status.
 
-    ``✓ published``, ``● pending_curation``, ``✗ rejected``, ``○ withdrawn`` —
-    the state word is always preserved so output stays greppable.
+    ``✓ published``, ``● pending_curation``, ``✗ changes requested``,
+    ``○ withdrawn`` — the API word is kept (so output stays greppable) except
+    where the web uses a different label (``theme.STATE_LABELS``).
     """
     return theme.state_badge(status)
 
@@ -105,6 +107,103 @@ def format_authors(authors: Any, sep: str = "; ") -> str:
     if isinstance(authors, (str, dict)) or not isinstance(authors, (list, tuple)):
         authors = [authors]
     return sep.join(name for name in (author_name(a) for a in authors) if name)
+
+
+# License spellings -> one canonical form. A compact port of the back end's
+# ``normalize_license`` (connect_server aws/v2 metadata.py) and the web's
+# ``normalizeLicense`` (lib/display.ts): same canonical forms, so a license
+# reads the same in the API, the CLI and the web pages. Change them together.
+_SIMPLE_LICENSES = [
+    (re.compile(r"^(?:the )?mit(?: licen[sc]e)?$", re.I), "MIT"),
+    (
+        re.compile(
+            r"^(?:the )?(?:gnu )?(?:general public licen[sc]e|gpl)[ -]?v?(?:ersion )?([23])(?:\.0)?(?:[ -]only)?$",
+            re.I,
+        ),
+        lambda m: f"GPL-{m.group(1)}.0",
+    ),
+    (re.compile(r"^apache(?: licen[sc]e)?,?[ -]?v?(?:ersion )?2(?:\.0)?$", re.I), "Apache-2.0"),
+    (re.compile(r"^bsd[ -]?3[ -]?clause(?: licen[sc]e)?$", re.I), "BSD-3-Clause"),
+    (re.compile(r"^(?:mozilla public licen[sc]e|mpl)[ -]?v?(?:ersion )?2(?:\.0)?$", re.I), "MPL-2.0"),
+    (re.compile(r"^(?:the )?unlicen[sc]e$", re.I), "Unlicense"),
+]
+_CC_FILLER = frozenset({
+    "creative", "commons", "cc", "license", "licence", "international",
+    "generic", "unported", "version", "the",
+})
+_CC_ELEMENTS = {
+    "by": "by", "attribution": "by", "nc": "nc", "noncommercial": "nc",
+    "sa": "sa", "sharealike": "sa", "nd": "nd", "noderivs": "nd", "noderivatives": "nd",
+}
+_CC_URL = re.compile(
+    r"^https?://(?:www\.)?creativecommons\.org/(?:licenses/([a-z-]+)|publicdomain/(zero))"
+    r"/(\d+(?:\.\d+)?)(?:/([a-z]{2}))?/?(?:legalcode)?$",
+    re.I,
+)
+
+
+def _cc_id(elements: set, version: Optional[str], jurisdiction: Optional[str]) -> Optional[str]:
+    """``{"by", "nc"}`` + ``4`` -> ``CC-BY-NC-4.0``; None when not a valid CC license."""
+    if "by" not in elements or {"sa", "nd"} <= elements:
+        return None
+    parts = ["CC", "BY"] + [e.upper() for e in ("nc", "sa", "nd") if e in elements]
+    if version:
+        parts.append(version if "." in version else f"{version}.0")
+        if jurisdiction:
+            parts.append(jurisdiction)
+    return "-".join(parts)
+
+
+def normalize_license(raw: Any) -> Optional[str]:
+    """One SPDX-style spelling per license; unknown strings pass through trimmed.
+
+    ``Creative Commons Attribution 4.0``, ``CC-BY 4.0`` and ``CC BY 4.0`` all
+    read ``CC-BY-4.0``; likewise CC0-1.0, the other CC variants, MIT, GPL-3.0,
+    Apache-2.0, BSD-3-Clause, MPL-2.0 and Unlicense. Blank or non-string -> None.
+    """
+    if not isinstance(raw, str):
+        return None
+    value = " ".join(raw.split())
+    if not value:
+        return None
+    url = _CC_URL.match(value)
+    if url:
+        elements, zero, version, jurisdiction = url.groups()
+        if zero:
+            return "CC0-1.0"
+        found = _cc_id(set(elements.lower().split("-")), version, (jurisdiction or "").upper() or None)
+        if found:
+            return found
+    for pattern, spdx in _SIMPLE_LICENSES:
+        match = pattern.match(value)
+        if match:
+            return spdx(match) if callable(spdx) else spdx
+
+    lower = value.lower()
+    if re.match(r"^cc ?-?0\b|^cc ?zero\b|^creative commons zero\b", lower):
+        if re.match(r"^(cc ?-?0|cc ?zero|creative commons zero)( v?1(\.0)?)?( universal)?( license)?$", lower):
+            return "CC0-1.0"
+        return value
+    if not re.match(r"^(creative commons|cc\b|attribution\b)", lower):
+        return value
+    # Creative Commons names: anything carrying a word not recognised passes
+    # through verbatim rather than being misread.
+    rest, us_count = re.subn(r"\bunited states\b", " ", lower, count=1)
+    jurisdiction = "US" if us_count else None
+    version: Optional[str] = None
+    elements: set = set()
+    for token in (t for t in re.split(r"[\s\-_/(),]+", rest) if t):
+        if re.match(r"^v?\d+(\.\d+)?$", token):
+            if version:
+                return value
+            version = token.lstrip("v")
+        elif token in _CC_ELEMENTS:
+            elements.add(_CC_ELEMENTS[token])
+        elif token == "us":
+            jurisdiction = "US"
+        elif token not in _CC_FILLER:
+            return value
+    return _cc_id(elements, version, jurisdiction) or value
 
 
 def read_client(
@@ -305,12 +404,10 @@ def confirm_or_abort(
     The one implementation for every mutating command (dataset withdraw /
     resubmit, admin approve / reject / delete / rebuild-embeddings).
 
-    ``--yes`` always skips it. Under ``--json`` a prompt is impossible — it
-    would write chrome onto stdout and block a pipeline — so the missing
-    ``--yes`` is a usage error (the shared envelope, exit
-    :data:`EXIT_USAGE`) rather than a silent go-ahead. A non-TTY stdin without
-    ``--json`` keeps the historical behaviour of proceeding, so existing
-    scripts are unaffected.
+    ``--yes`` always skips it. In non-interactive contexts (both ``--json`` and
+    any non-TTY stdin such as scripts, pipes, or CI runners), a prompt cannot
+    be answered safely, so omitting ``--yes`` fails closed with
+    :data:`EXIT_USAGE` rather than proceeding destructively.
     """
     import typer
 
@@ -324,7 +421,15 @@ def confirm_or_abort(
         )
     probe = is_interactive or interactive_stdin
     if not probe():
-        return
+        console.print()
+        console.print(
+            theme.error_panel(
+                "Confirmation required in non-interactive mode.",
+                title="Confirmation required",
+                hint="pass --yes to confirm non-interactively",
+            )
+        )
+        raise typer.Exit(code=EXIT_USAGE)
     if not typer.confirm(question, default=False):
         raise typer.Exit(code=EXIT_ERROR)
 

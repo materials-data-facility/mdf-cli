@@ -100,7 +100,7 @@ class Submission(BaseModel):
             payload["organization"] = self.organization
         if self.tags:
             payload["tags"] = self.tags
-        if self.acl:
+        if self.acl is not None:
             payload["acl"] = self.acl
 
         # Attribution

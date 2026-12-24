@@ -20,6 +20,17 @@ def _default_config_path() -> Path:
     return Path.home() / ".config" / "mdf" / "config.json"
 
 
+def ensure_config_dir(path: Path) -> Path:
+    """Create the MDF config directory with owner-only (0o700) permissions."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        if not path.is_symlink():
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
 class GlobalConfig:
     """JSON-backed global config at ~/.config/mdf/config.json."""
 
@@ -29,16 +40,16 @@ class GlobalConfig:
         self._load()
 
     def _load(self) -> None:
-        if self._path.exists():
-            try:
+        try:
+            if self._path.exists():
                 self._data = json.loads(self._path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+            else:
                 self._data = {}
-        else:
+        except (json.JSONDecodeError, OSError):
             self._data = {}
 
     def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_config_dir(self._path.parent)
         self._path.write_text(json.dumps(self._data, indent=2) + "\n", encoding="utf-8")
 
     # --- Typed properties ---
@@ -182,9 +193,9 @@ def _token_key(base_url: str) -> str:
 def _read_saved_tokens() -> dict:
     """The saved tokens, or {} — never read through a symlink (writes refuse one too)."""
     path = saved_token_path()
-    if path.is_symlink():
-        return {}
     try:
+        if path.is_symlink():
+            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
@@ -200,7 +211,7 @@ def _write_saved_tokens(tokens: dict) -> Path:
         if path.exists():
             path.unlink()
         return path
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_config_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:

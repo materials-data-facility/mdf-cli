@@ -270,8 +270,8 @@ def get_authorizer(
     else:
         resource_server = _scope_to_resource_server(scope)
 
-    # Ensure token directory exists
-    token_path.parent.mkdir(parents=True, exist_ok=True)
+    # Ensure token directory exists with owner-only permissions
+    core_config.ensure_config_dir(token_path.parent)
 
     # Set up token storage and app config
     storage = JSONTokenStorage(str(token_path))
@@ -295,11 +295,15 @@ def get_authorizer(
     return app.get_authorizer(resource_server)
 
 
+def _default_token_path() -> Path:
+    return Path.home() / ".config" / "mdf" / "tokens.json"
+
+
 def get_authorizer_for_scopes(
     scopes: list[str],
     client_id: Optional[str] = None,
     app_name: str = APP_NAME,
-    token_path: Path = DEFAULT_TOKEN_PATH,
+    token_path: Optional[Path] = None,
     no_browser: bool = False,
     interactive: Optional[bool] = None,
 ) -> dict[str, AccessTokenAuthorizer | RefreshTokenAuthorizer]:
@@ -320,8 +324,9 @@ def get_authorizer_for_scopes(
         AuthRequired: If a login is needed and prompting is not allowed.
     """
     client_id = client_id or MDF_AGENT_CLIENT_ID
+    token_path = token_path or _default_token_path()
 
-    token_path.parent.mkdir(parents=True, exist_ok=True)
+    core_config.ensure_config_dir(token_path.parent)
     storage = JSONTokenStorage(str(token_path))
     config = GlobusAppConfig(
         token_storage=storage,
@@ -350,19 +355,46 @@ def get_authorizer_for_scopes(
     return result
 
 
-def logout(token_path: Path = DEFAULT_TOKEN_PATH) -> bool:
-    """Clear cached tokens and log out.
+def logout(
+    token_path: Optional[Path] = None,
+    client_id: Optional[str] = None,
+) -> bool:
+    """Revoke (best-effort) and clear cached tokens.
 
     Args:
         token_path: Path to token storage file.
+        client_id: Optional Globus client ID. Defaults to MDF_AGENT_CLIENT_ID.
 
     Returns:
         True if tokens were cleared, False if no tokens existed.
     """
-    if token_path.exists():
-        token_path.unlink()
-        return True
-    return False
+    token_path = token_path or _default_token_path()
+    try:
+        if not token_path.exists() and not token_path.is_symlink():
+            return False
+    except OSError:
+        return False
+
+    if not token_path.is_symlink():
+        try:
+            storage = JSONTokenStorage(str(token_path))
+            config = GlobusAppConfig(
+                token_storage=storage,
+                request_refresh_tokens=True,
+            )
+            app = UserApp(
+                APP_NAME,
+                client_id=client_id or MDF_AGENT_CLIENT_ID,
+                config=config,
+            )
+            app.logout()
+        except Exception:
+            # Best-effort revocation: always proceed to clear local tokens even
+            # if offline, corrupted, or the Globus Auth endpoint is unreachable.
+            pass
+
+    token_path.unlink(missing_ok=True)
+    return True
 
 
 def login_required_for(
@@ -370,7 +402,7 @@ def login_required_for(
     *,
     service: str | None = None,
     client_id: Optional[str] = None,
-    token_path: Path = DEFAULT_TOKEN_PATH,
+    token_path: Optional[Path] = None,
 ) -> bool:
     """Check if login is required for a set of scopes.
 
@@ -387,7 +419,11 @@ def login_required_for(
     Returns:
         True if login is required (tokens missing/insufficient), False otherwise.
     """
-    if not token_path.exists():
+    token_path = token_path or _default_token_path()
+    try:
+        if not token_path.exists():
+            return True
+    except OSError:
         return True
 
     if scopes is None:
@@ -408,7 +444,7 @@ def login_required_for(
 def is_logged_in(
     service_instance: Optional[str] = None,
     client_id: Optional[str] = None,
-    token_path: Path = DEFAULT_TOKEN_PATH,
+    token_path: Optional[Path] = None,
 ) -> bool:
     """Check if user has valid cached tokens.
 

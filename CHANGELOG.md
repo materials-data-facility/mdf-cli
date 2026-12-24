@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+- Destructive commands (`dataset withdraw`/`resubmit`, `admin approve`/`reject`/`delete`/
+  `rebuild-embeddings`) no longer proceed silently when stdin is not a terminal: without `--yes`
+  they exit 2. Scripts and CI jobs must pass `--yes`.
+- `MDF_CONNECT_TOKEN` and `MDF_CLIENT_ID`/`MDF_CLIENT_SECRET` are only sent to the known MDF
+  services. With a custom `--api-url`/`MDF_API_URL` they raise an auth error; pass `--token`
+  explicitly or set `MDF_TRUST_API_URL=1` for a host you trust.
+- Plain `http://` API URLs are refused except on loopback; set `MDF_ALLOW_INSECURE_HTTP=1` for
+  local development.
+- A manifest `dataset_acl`, an empty `acl: []`, blank entries, or `public` mixed with identities
+  are now validation errors (exit 2) instead of silently publishing the dataset as public.
+- `mdf login` exits 4 (auth) instead of 1 when it cannot obtain a token.
+- `mdf show --files --json` now reports `/preview/{id}/files` (`size_bytes`, `content_type`)
+  under `files`, and `--sample` is reported separately under `sample`; both flags can be combined.
+- `mdf status --watch --json` writes one JSON envelope per poll.
+
+### Dependencies
+- `nameparser` is capped below 3.0, which removed the `HumanName` class `mdf.models.datacite` imports.
+- `typer` is capped below 0.29, which changed the `--help` layout and cut off long option text.
+
+### Security
+- Clone, import and Globus listings reject path traversal, absolute and drive-letter paths, and
+  symlinks escaping the output folder; zip downloads are capped in member count and size and
+  refuse symlink entries.
+- Uploads, the zip archive and `mdf check` share one file filter: dotfiles, hidden folders
+  (`.git`, `.env`, …), `mdf.yaml` and symlinks leaving the data folder are never uploaded, also
+  when selected by an `include:` glob.
+- Upload keeps each file's path relative to its data source and refuses to start when two local
+  files would land on the same remote path (an `exclude:`-only source used to flatten
+  `x/run.csv` and `y/run.csv` onto one file).
+- `mdf clone` no longer sends `MDF_CONNECT_TOKEN` to an untrusted `--api-url`.
+- Source ids are percent-encoded in every API path; only GET/HEAD/OPTIONS are retried and
+  `Retry-After` is capped at 60 s. `mdf logout` revokes tokens; `~/.config/mdf` is created 0700.
+
+### Added
+- `mdf publish --acl` / `mdf check --acl` (repeatable); `mdf login --api-url` and
+  `--token-stdin`; `mdf list --start-key` for paging.
+- MCP server: `get_related` and `diff_versions` tools, `offset` on `search_datasets`,
+  `limit`/`offset` on `get_versions`, `datacite` on `get_citation` (all read-only).
+
+### Changed
+- `mdf search` prints one block per hit (ID line, then the full title and the first authors)
+  instead of a table, so neither the ID nor the title is ever cut at 80 columns.
+- `mdf versions` shows the bare DOI on one line and the date without the time of day; the
+  title column wraps instead of being squeezed.
+
+### Fixed
+- `mdf mcp serve` and `mdf mcp install` printed `pip install "mdf-cli"` when the MCP extra was
+  missing: Rich markup swallowed the `[mcp]`. The hint now reads `pip install "mdf-cli[mcp]"`.
+
 ## 0.3.0 — 2026-09-25
 
 ### Breaking

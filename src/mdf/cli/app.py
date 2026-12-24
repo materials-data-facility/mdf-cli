@@ -8,6 +8,7 @@ from typing import Any
 import typer
 import typer.rich_utils as typer_rich_utils
 from rich import box as rich_box
+from rich.markup import escape
 from rich.panel import Panel as RichPanel
 
 try:  # Typer >= 0.26 vendors click; its UsageError is what bad flags/values raise.
@@ -19,13 +20,14 @@ from typer.core import TyperGroup
 from mdf.auth.globus import interactive_login
 from mdf.cli import theme
 from mdf.cli.formatting import (
+    EXIT_NOT_FOUND,
     EXIT_USAGE,
     console,
     fail_auth_required,
     json_fail,
     login_allowed,
 )
-from mdf.core.exceptions import AuthRequired
+from mdf.core.exceptions import AuthRequired, DatasetNotFoundError
 from mdf.version import __version__
 
 
@@ -46,6 +48,43 @@ class MDFGroup(TyperGroup):
                 return super().invoke(ctx)
             except AuthRequired as exc:
                 fail_auth_required(exc, json_mode=json_mode)
+            except DatasetNotFoundError as exc:
+                hint = exc.hint or "check the identifier, or find it with `mdf search <query>`"
+                if json_mode:
+                    json_fail(
+                        kind="not_found",
+                        message=str(exc),
+                        hint=hint,
+                        exit_code=EXIT_NOT_FOUND,
+                    )
+                console.print()
+                console.print(
+                    theme.error_panel(
+                        escape(str(exc)),
+                        title="Not found",
+                        border="yellow",
+                        hint=hint,
+                    )
+                )
+                raise typer.Exit(code=EXIT_NOT_FOUND)
+            except ValueError as exc:
+                hint = "check the identifier, service name, or --api-url and try again"
+                if json_mode:
+                    json_fail(
+                        kind="validation",
+                        message=str(exc),
+                        hint=hint,
+                        exit_code=EXIT_USAGE,
+                    )
+                console.print()
+                console.print(
+                    theme.error_panel(
+                        escape(str(exc)),
+                        title="Invalid input",
+                        hint=hint,
+                    )
+                )
+                raise typer.Exit(code=EXIT_USAGE)
             except UsageError as exc:
                 # Bad flags or values (unknown option, bad choice, missing
                 # argument). Human mode keeps click's own message; --json gets
@@ -144,7 +183,11 @@ def main_callback(
 
     # First-run: no config file yet
     cfg_path = Path.home() / ".config" / "mdf" / "config.json"
-    if not cfg_path.exists():
+    try:
+        has_cfg = cfg_path.exists()
+    except OSError:
+        has_cfg = False
+    if not has_cfg:
         console.print(_LOGO)
         console.print(theme.panel(
             "[secondary]Publish, find and reuse materials data.[/secondary]\n"

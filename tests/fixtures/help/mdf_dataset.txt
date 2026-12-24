@@ -12,5 +12,6 @@
   edit      Edit metadata on a submission.
   withdraw  Withdraw a pending_curation submission.
   resubmit  Resubmit a rejected dataset back to the curation queue.
+  cover     Manage a dataset's cover photo without creating a new dataset version.
 
 

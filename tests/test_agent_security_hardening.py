@@ -187,7 +187,7 @@ def test_download_follows_redirects(monkeypatch, tmp_path):
     dest = tmp_path / "out.bin"
     _download_https_file("https://zenodo.org/record/1/files/x.bin", dest, "secret-token")
 
-    assert recorded.get("follow_redirects") is True
+    assert recorded.get("follow_redirects") is False
     assert dest.read_bytes() == b"redirected-body"
     # No token to zenodo (foreign host) and none to the redirect target either.
     assert auth_by_host == [("zenodo.org", None), ("s3.example.com", None)]

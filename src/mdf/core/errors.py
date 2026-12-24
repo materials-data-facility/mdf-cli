@@ -175,9 +175,10 @@ def classify_api_error(result: Any) -> Dict[str, Optional[str]]:
     if message is None:
         message = str(raw_error)
 
-    # Only show the raw server text when it adds something beyond the message.
+    # Show the raw server detail whenever it adds actionable context beyond the
+    # canned message (e.g. "Requires curator group membership", "Version 9.9 not found").
     detail: Optional[str] = str(raw_error)
-    if detail == message or kind in ("auth", "forbidden", "rate_limit", "not_found"):
+    if detail == message or detail == "Unknown error":
         detail = None
 
     code = f"HTTP {status}" if status is not None else None

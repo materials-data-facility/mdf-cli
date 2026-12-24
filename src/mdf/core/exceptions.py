@@ -32,3 +32,18 @@ class AuthRequired(MDFError):
         super().__init__(message)
         #: Recovery advice more specific than "run `mdf login`", when there is one.
         self.hint = hint
+
+
+class DatasetNotFoundError(MDFError):
+    """Raised when a dataset identifier (such as a DOI) cannot be resolved."""
+
+    def __init__(
+        self,
+        message: str = "Dataset not found",
+        *,
+        identifier: str | None = None,
+        hint: str | None = None,
+    ):
+        super().__init__(message)
+        self.identifier = identifier
+        self.hint = hint

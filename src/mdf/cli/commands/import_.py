@@ -245,26 +245,34 @@ def import_external(
         err_console.print(f"[warn]{_STAGING_DOI_NOTICE}[/warn]", soft_wrap=True)
 
     if json_output:
+        from pydantic import BaseModel
+
+        serializable_result = dict(result)
+        if isinstance(serializable_result.get("manifest"), BaseModel):
+            serializable_result["manifest"] = serializable_result["manifest"].model_dump(
+                exclude_none=True
+            )
         emit_json_result(
             pub_result,
-            {"import": result, "publish": pub_result},
-            extra={"import": result, "publish": pub_result},
+            {"import": serializable_result, "publish": pub_result},
+            extra={"import": serializable_result, "publish": pub_result},
         )
         return
 
     if pub_result.get("success"):
         source_id_val = pub_result.get("source_id")
+        status_val = pub_result.get("status") or "pending_curation"
         detail = theme.detail_table(label_width=13)
         detail.add_row("Source ID", theme.ident(source_id_val))
         detail.add_row("External DOI", escape(str(metadata.get("doi", "N/A"))))
         detail.add_row("Service", escape(str(resolved)))
-        detail.add_row("Status", format_status_badge("pending_curation"))
+        detail.add_row("Status", format_status_badge(status_val))
         console.print()
         console.print(theme.success_panel(
             detail,
             title="Published successfully!",
             emoji=theme.PACKAGE,
-            subtitle="awaiting curation",
+            subtitle="awaiting curation" if status_val == "pending_curation" else status_val.replace("_", " "),
         ))
         if source_id_val:
             cfg = GlobalConfig()

@@ -141,8 +141,10 @@ def approve(
         detail = theme.detail_table(label_width=8)
         detail.add_row("Dataset", theme.ident(source_id))
         detail.add_row("Status", format_status_badge("approved"))
-        if result.get("doi"):
-            detail.add_row("DOI", f"https://doi.org/{escape(str(result.get('doi')))}")
+        raw_doi = result.get("doi")
+        doi_str = raw_doi.get("doi") if isinstance(raw_doi, dict) else raw_doi
+        if doi_str:
+            detail.add_row("DOI", f"https://doi.org/{escape(str(doi_str))}")
         console.print()
         console.print(theme.success_panel(
             detail, title="Approved", subtitle="publication started"

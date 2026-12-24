@@ -18,6 +18,12 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def _isolate_home(monkeypatch, tmp_path):
+    """Keep tests isolated from the developer's real ~/.config/mdf."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
+@pytest.fixture(autouse=True)
 def _no_identity_lookup(monkeypatch):
     """`status --auth`/`login` look up name+email over the network; tests never do.
 
